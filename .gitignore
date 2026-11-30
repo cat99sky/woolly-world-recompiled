@@ -1,0 +1,9 @@
+# Public tree is opt-in. Local inputs, generated C, builds and saves stay local.
+*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/yww.py
+!/docs/
+!/docs/BUILD.md
+!/docs/COMPATIBILITY.md

@@ -1,2 +1,25 @@
-# woolly-world-recompiled
-Source-only Linux/Vulkan build of Yoshi's Woolly World for Wii U (JP v32). Builds locally from your own extracted game.
+# Yoshi's Woolly World Recompiled
+
+An early, community-maintained native Linux build of *Yoshi's Woolly World* for Wii U. The build translates the Japanese v32 PowerPC executable into C on your computer and links it to a Vulkan renderer and Cafe OS runtime. The game runs with a standard controller. Nintendo and Good-Feel are unaffiliated with this project.
+
+**Supported input:** a locally extracted copy of the Japanese v32 release. Its `code/pj023.rpx` must match SHA-256 `b403574f845cb3375444dbd10a3d6c16bf2e916a36079ef803cfe981caaf0005`. Keep the original `content/` directory alongside `code/`. This repository distributes the build driver and documentation. You supply the game files.
+
+## Build and play
+
+Use Linux x86-64 with Python 3.11+, Git, Clang/Clang++, CMake, Ninja and the Vulkan/SDL development packages listed in the [build guide](docs/BUILD.md). From this checkout:
+
+```sh
+python3 yww.py verify "/path/to/extracted-game"
+python3 yww.py build "/path/to/extracted-game"
+python3 yww.py run "/path/to/extracted-game"
+```
+
+World 1-1 completion, a cold save reload into 1-2 and a world 1-4 room transition have been reported on the development runtime. The public build wrapper needs an independent full-game build and playthrough. See [compatibility and reporting](docs/COMPATIBILITY.md) for the exact scope. This profile starts with the 60 Hz configuration and 1× internal resolution. Set `WWHD_RES_SCALE=3` for the 2160-line internal rendering target.
+
+## Runtime and credits
+
+The driver fetches [the Yoshi-specific runtime revision](https://github.com/cat99sky/twilight-princess-hd-recomp/tree/657f057fbd78bbe3e7c596eaccf75103c0238f2a). It includes the Yoshi title fixes, the PowerPC translator, GPU backend and controller support. The revision stays pinned so that two builds start from the same source. [AsadSi's Twilight Princess HD port](https://github.com/AsadSi/twilight-princess-hd-recomp) and [ZeldaWWHDRecomp](https://github.com/ZeldaWWHDRecomp/ZeldaWWHDRecomp) supplied the shared foundation. See the runtime's [credits](https://github.com/cat99sky/twilight-princess-hd-recomp/blob/657f057fbd78bbe3e7c596eaccf75103c0238f2a/CREDITS.md) and its third-party notices for individual contributions.
+
+This project's build driver is distributed under the [Mozilla Public License 2.0](LICENSE). Dependencies retain their respective licenses. Contributions and bug reports should contain your own source or a short description of the problem. Keep dumps, generated game code, compiled game binaries, caches, keys and personal saves on your machine.
+
+**中文简介**：面向 SteamOS/Linux 的 Wii U《毛线耀西》原生重编译构建入口，当前支持日版 v32。请自行准备匹配版本的已提取游戏目录。可先用 `verify` 核对版本，再在本机生成代码并编译。运行配置和已验证关卡见上述两份文档。
