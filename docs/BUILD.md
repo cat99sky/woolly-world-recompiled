@@ -4,7 +4,14 @@ The target is x86-64 Linux with Vulkan 1.3 and a standard gamepad. Build in a Li
 
 - Python 3.11 or later and Git
 - Clang and Clang++ with C++20 support, CMake 3.20 or later and Ninja
-- Vulkan headers and loader, SDL 3 development files, glslang with the CMake targets for SPIR-V and default resource limits, zlib and LZ4 development files
+- Vulkan headers and loader, SDL 3 development files, glslang with the CMake targets for SPIR-V and default resource limits, zlib, LZ4 and zstd development files
+
+On Debian 13 (trixie) x86-64, these are the package names for the build environment:
+
+```sh
+sudo apt install build-essential python3 git clang cmake ninja-build pkg-config \
+    libvulkan-dev libsdl3-dev glslang-dev glslang-tools zlib1g-dev liblz4-dev libzstd-dev
+```
 
 The original SteamOS development builds used a Fedora build environment. The game needs a working Vulkan graphics driver at run time. When memory is limited, set `CMAKE_BUILD_PARALLEL_LEVEL=2` before building. Keep the game and compiler output on a filesystem with space for the generated C and object files.
 
@@ -24,5 +31,16 @@ For Steam Game Mode, add the system Python 3 executable as a non-Steam game and 
 ## Development without game data
 
 Run `python3 yww.py smoke` to generate placeholder functions and compile the host renderer and runtime. The output goes to `.build/smoke/`, separate from the game build. A successful link verifies toolchain compatibility. On a machine with a Vulkan display, the resulting binary also accepts `--renderer-smoke` for upstream's hardware checks. Neither check establishes title compatibility.
+
+We built and linked the placeholder executable from a fresh public checkout on Debian 13 with Clang 19.1.7. We also ran the renderer checks using Mesa lavapipe and SDL's offscreen driver. Texture uploads, depth copies, triangle drawing and swapchain presentation passed. To repeat on Debian 13, install `mesa-vulkan-drivers` and run from the repository root:
+
+```sh
+python3 yww.py smoke
+SDL_VIDEO_DRIVER=offscreen SDL_VIDEODRIVER=offscreen \
+    VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
+    .build/smoke/cmake/wwhd --renderer-smoke
+```
+
+This exercises the shared renderer using software Vulkan. The title-specific translation, physical controller and in-game behavior require a separate check with a supported local copy of the game.
 
 The source distribution contains only the small build driver, license and documentation. Publishing changes to the shared runtime should preserve its license and attribution. Submit the source change or link the upstream PR, and update the pinned revision once the relevant scene has been checked.
