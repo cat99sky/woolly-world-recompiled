@@ -6,7 +6,7 @@ The following observations come from Japanese v32 development builds on SteamOS 
 | --- | --- |
 | World 1-1 | Completed on a development build at 1×, including platform knitting and the goal. A new process read the resulting save and entered 1-2. |
 | Archive loading and saves | Concurrent archive header reads and positioned save writes were fixed. The character and distant scenery also needed GPU corrections. [Runtime changes](https://github.com/cat99sky/twilight-princess-hd-recomp/pull/3) |
-| Frame pacing | A timed 1-1 route showed recurrent amiibo-worker stalls and first-use shader compilation stalls. The runtime includes polling and shader-cache changes. [Measurements and test method](https://github.com/cat99sky/twilight-princess-hd-recomp/blob/657f057fbd78bbe3e7c596eaccf75103c0238f2a/docs/yww-steamos-frame-pacing.md) |
+| Frame pacing | A timed 1-1 route showed recurrent amiibo-worker stalls and first-use shader compilation stalls. The runtime includes polling and shader-cache changes. [Measurements and test method](https://github.com/cat99sky/twilight-princess-hd-recomp/blob/bd8d16b9166bc8ad02eb5f0f17bd335222325fb0/docs/yww-steamos-frame-pacing.md) |
 | World map | The Japanese build uses its own 60 Hz map timing path. [Timing change](https://github.com/cat99sky/twilight-princess-hd-recomp/pull/8) |
 | World 1-4 | A room transition was checked after the unbound Vulkan sampled-image fix. This check covered the first blue door. [Renderer fix](https://github.com/cat99sky/twilight-princess-hd-recomp/pull/9) |
 
@@ -15,3 +15,10 @@ The local build profile targets the 60 Hz baseline. Other regions, whole-game co
 ## Reporting a result
 
 Include the build-driver revision, runtime commit, RPX digest, OS, GPU and driver; specify the world, stage, display mode, render scale and steps to reproduce. For a save regression, describe whether you exited the process and relaunched before loading. For timing, report the scene, sampling interval, frame-time distribution and whether the measurement is a game swap counter or actual presentation. A short, redacted diagnostic excerpt is enough. Keep game files, generated C, saves and GPU captures local.
+
+
+## Host regression checks
+
+The current runtime stages save writes next to the destination and publishes each file on a successful close. Rollback cancels pending writes. It does not undo an already closed file. A forced exit can leave a hidden temporary file, which directory enumeration ignores. Built-in game saves remain separate from emulator-style snapshots. The latter have no frame hook in this profile, so host shortcuts and settings are disabled.
+
+Linux tests cover interrupted writes, queue restart, virtual input and offscreen Vulkan rendering. The gameplay observations above predate this update. A fresh playthrough with JP v32 and a physical GPU is still pending.

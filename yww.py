@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parent
 WORK = ROOT / ".build"
 RUNTIME = WORK / "runtime"
 REMOTE = "https://github.com/cat99sky/twilight-princess-hd-recomp.git"
-REVISION = "657f057fbd78bbe3e7c596eaccf75103c0238f2a"
+REVISION = "bd8d16b9166bc8ad02eb5f0f17bd335222325fb0"
+PREVIOUS_REVISION = "657f057fbd78bbe3e7c596eaccf75103c0238f2a"
 RPX_SHA256 = "b403574f845cb3375444dbd10a3d6c16bf2e916a36079ef803cfe981caaf0005"
 
 
@@ -37,13 +38,14 @@ def fetch_runtime():
         raise ValueError("The runtime directory must be a Git checkout.")
     git = ["git", "-C", str(RUNTIME)]
     head = subprocess.run(git + ["rev-parse", "--verify", "HEAD"], capture_output=True, text=True)
-    if head.returncode:
-        subprocess.run(git + ["fetch", "--depth=1", REMOTE, REVISION], check=True)
-        subprocess.run(git + ["checkout", "--detach", REVISION], check=True)
-    elif head.stdout.strip() != REVISION:
-        raise ValueError("Unexpected runtime revision. Move .build/runtime aside and retry.")
     if subprocess.check_output(git + ["status", "--porcelain"]).strip():
         raise ValueError("Use a clean runtime checkout. Keep local changes in a separate directory.")
+    if head.returncode or head.stdout.strip() != REVISION:
+        if not head.returncode and (head.stdout.strip() != PREVIOUS_REVISION or
+                subprocess.run(git + ["symbolic-ref", "-q", "HEAD"], capture_output=True).returncode != 1):
+            raise ValueError("Unexpected runtime revision. Move .build/runtime aside and retry.")
+        subprocess.run(git + ["fetch", "--depth=1", REMOTE, REVISION], check=True)
+        subprocess.run(git + ["checkout", "--detach", REVISION], check=True)
     print(f"Runtime {REVISION}", flush=True)
 
 
@@ -69,11 +71,14 @@ def build(game):
     else:
         subprocess.run([sys.executable, str(RUNTIME / "tools/recomp/stubgen.py"), str(generated)], check=True)
     binary_dir = build_dir / "cmake"
+    stamp = binary_dir / "runtime-revision"
+    stamp.unlink(missing_ok=True)
     subprocess.run(["cmake", "-S", str(RUNTIME), "-B", str(binary_dir), "-G", "Ninja",
                     "-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++",
                     "-DCMAKE_BUILD_TYPE=Release", "-DWWHD_RENDERER=VULKAN",
                     f"-DGEN_DIR={generated}"], check=True)
     subprocess.run(["cmake", "--build", str(binary_dir), "--target", "wwhd"], check=True)
+    stamp.write_text(REVISION + "\n", encoding="ascii")
     print(binary_dir / "wwhd")
 
 
@@ -82,12 +87,19 @@ def run(game, save):
     binary = WORK / "jp-v32/cmake/wwhd"
     if not binary.is_file():
         raise ValueError("Build this title first with: python3 yww.py build GAME")
+    stamp = binary.parent / "runtime-revision"
+    if not stamp.is_file() or stamp.read_text(encoding="ascii").strip() != REVISION:
+        raise ValueError("Runtime changed. Rebuild before playing: python3 yww.py build GAME")
     save.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, WWHD_RPX="pj023.rpx", WWHD_INTERP="0",
+    env = dict(os.environ, WWHD_RPX="pj023.rpx", WWHD_INTERP="0", WWHD_INTERP_FPS="60",
                WWHD_GAME_UI_ONLY="1", WWHD_PRO_CONTROLLER="1", WWHD_VIEW_BUTTON="0")
     env.setdefault("WWHD_RES_SCALE", "1")
     state = save.parent / "runtime"
     state.mkdir(parents=True, exist_ok=True)
+    # The shared host appends its own "tphd" directory to XDG_CONFIG_HOME.
+    # Scope settings, mod profiles and shader data to this game.
+    env["XDG_CONFIG_HOME"] = str(state / "config")
+    env["XDG_CACHE_HOME"] = str(state / "cache")
     os.chdir(state)
     os.execve(binary, [str(binary), "--game", str(game), "--save", str(save)], env)
 

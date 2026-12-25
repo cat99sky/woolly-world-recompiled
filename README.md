@@ -14,11 +14,13 @@ python3 yww.py build "/path/to/extracted-game"
 python3 yww.py run "/path/to/extracted-game"
 ```
 
+After updating the driver, run the build command again before playing. The default save directory stays the same.
+
 World 1-1 completion, a cold save reload into 1-2 and a world 1-4 room transition have been reported on the development runtime. The public build wrapper needs an independent full-game build and playthrough. See [compatibility and reporting](docs/COMPATIBILITY.md) for the exact scope. This profile starts with the 60 Hz configuration and 1× internal resolution. Set `WWHD_RES_SCALE=3` for the 2160-line internal rendering target.
 
 ## Runtime and credits
 
-The driver fetches [the Yoshi-specific runtime revision](https://github.com/cat99sky/twilight-princess-hd-recomp/tree/657f057fbd78bbe3e7c596eaccf75103c0238f2a). It includes the Yoshi title fixes, the PowerPC translator, GPU backend and controller support. The revision stays pinned so that two builds start from the same source. [AsadSi's Twilight Princess HD port](https://github.com/AsadSi/twilight-princess-hd-recomp) and [ZeldaWWHDRecomp](https://github.com/ZeldaWWHDRecomp/ZeldaWWHDRecomp) supplied the shared foundation. See the runtime's [credits](https://github.com/cat99sky/twilight-princess-hd-recomp/blob/657f057fbd78bbe3e7c596eaccf75103c0238f2a/CREDITS.md) and its third-party notices for individual contributions.
+The driver fetches [the Yoshi-specific runtime revision](https://github.com/cat99sky/twilight-princess-hd-recomp/tree/bd8d16b9166bc8ad02eb5f0f17bd335222325fb0). It includes the Yoshi title fixes, the PowerPC translator, GPU backend and controller support. The revision stays pinned so that two builds start from the same source. [AsadSi's Twilight Princess HD port](https://github.com/AsadSi/twilight-princess-hd-recomp) and [ZeldaWWHDRecomp](https://github.com/ZeldaWWHDRecomp/ZeldaWWHDRecomp) supplied the shared foundation. See the runtime's [credits](https://github.com/cat99sky/twilight-princess-hd-recomp/blob/bd8d16b9166bc8ad02eb5f0f17bd335222325fb0/CREDITS.md) and its third-party notices for individual contributions.
 
 This project's build driver is distributed under the [Mozilla Public License 2.0](LICENSE). Dependencies retain their respective licenses. Contributions and bug reports should contain your own source or a short description of the problem. Keep dumps, generated game code, compiled game binaries, caches, keys and personal saves on your machine.
 
