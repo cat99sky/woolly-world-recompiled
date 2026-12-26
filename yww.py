@@ -21,9 +21,11 @@ LOCAL_PATCHES = (
     "07-geometry-raster-and-async.patch",
     "08-vulkan-pacing.patch",
     "09-particle-pipeline-warmup.patch",
+    "10-clear-as-depth.patch",
 )
-RUNTIME_TREE = "ec515c898f9a1218911a5872f84eb37693ad0cbd"
+RUNTIME_TREE = "cd72224fcd361f39edb42dae70ae271f499bd3e4"
 PREVIOUS_TREES = (
+    "ec515c898f9a1218911a5872f84eb37693ad0cbd",
     "39e46328858ff1c94f04b23958bcaae2b027b150",
     "7760c12a5093ebb3fd0864786b1502639d97ba80",
 )
