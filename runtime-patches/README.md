@@ -1,6 +1,6 @@
 # Woolly World runtime fixes
 
-This series contains the six source changes from [runtime PR #9](https://github.com/cat99sky/twilight-princess-hd-recomp/pull/9), including their C++ tests and Vulkan checks. The starting point is the [JP v32 map timing revision](https://github.com/cat99sky/twilight-princess-hd-recomp/tree/2b1a6adba01279d7b0b6e174242db3a117c978e3). Each row links to a patch in this repository and the corresponding original commit.
+Patches 01 through 06 contain the six source changes from [runtime PR #9](https://github.com/cat99sky/twilight-princess-hd-recomp/pull/9), including their C++ tests and Vulkan checks. The starting point is the [JP v32 map timing revision](https://github.com/cat99sky/twilight-princess-hd-recomp/tree/2b1a6adba01279d7b0b6e174242db3a117c978e3). Patch 07 builds on that shared revision and lives in this repository.
 
 | Patch in application order | Runtime commit | What to review |
 | --- | --- | --- |
@@ -10,6 +10,7 @@ This series contains the six source changes from [runtime PR #9](https://github.
 | [04 · Partial writes and stream output](04-depth-volume-and-streams.patch) | [7550439](https://github.com/cat99sky/twilight-princess-hd-recomp/commit/7550439c0092dac7a458b5bd7f341626fe4424fb) | Preserve depth, stencil and volume data and forward GPU exports to later vertex reads. |
 | [05 · Indexed stream output](05-indexed-streams.patch) | [e08a2e8](https://github.com/cat99sky/twilight-princess-hd-recomp/commit/e08a2e8e3544a864e13ee29dd899c2245846844b) | Separate guest vertex IDs from output positions, including repeated indices and instanced draws. |
 | [06 · Geometry and primitives](06-geometry-and-primitives.patch) | [6610565](https://github.com/cat99sky/twilight-princess-hd-recomp/commit/661056590dcab025df91ca8366575f6b21c9dc20) | Handle geometry shader stream output, cuts, restart boundaries and complete primitive counts. |
+| [07 - Geometry rasterization and async exports](07-geometry-raster-and-async.patch) | Standalone | Link ES, GS and PS. Publish variable-length exports on demand in submission order. |
 
 ## Verify or inspect
 
@@ -29,6 +30,8 @@ git -C "$review" diff --cached --stat
 git -C "$review" write-tree
 ```
 
-The complete series produces tree `a02013297cd8f0f3a392e6d2cefe6642f88887a2`. See the [build guide](../docs/BUILD.md) for the no-game build and the [renderer regression guide](https://github.com/cat99sky/twilight-princess-hd-recomp/blob/661056590dcab025df91ca8366575f6b21c9dc20/docs/yww-vulkan-regression.md) for coverage. Geometry rasterization remains outside the stream output path. Software Vulkan checks do not establish hardware frame rates or Wii U parity.
+The complete series produces tree `7760c12a5093ebb3fd0864786b1502639d97ba80`. See the [build guide](../docs/BUILD.md) for the no-game build and the [renderer regression guide](https://github.com/cat99sky/twilight-princess-hd-recomp/blob/661056590dcab025df91ca8366575f6b21c9dc20/docs/yww-vulkan-regression.md) for coverage. Patch 07 extends the vendored Cemu Latte translator and follows [Cemu's Vulkan stage layout](https://github.com/cemu-project/Cemu/blob/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.cpp). Raster draws use descriptor sets 0, 1 and 2 for export, pixel and geometry shaders respectively. When a draw requests both outputs, a separate storage-buffer pass captures stream data. The runtime tracks the guest cursors and fences locally.
+
+The synthetic renderer tests cover indexed triangles, lines, points, cuts, SPI defaults, restart boundaries, simultaneous raster and stream output, cursor saves and resets, partial CPU writes and producer ring wraparound. Software Vulkan checks do not establish hardware frame rates or Wii U parity.
 
 The patches retain the runtime's [MPL 2.0 license](../LICENSE) and [credits](https://github.com/cat99sky/twilight-princess-hd-recomp/blob/661056590dcab025df91ca8366575f6b21c9dc20/CREDITS.md), including the work of the ZeldaWWHDRecomp and Cemu contributors.
