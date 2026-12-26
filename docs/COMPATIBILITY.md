@@ -14,7 +14,7 @@ The local build profile targets the 60 Hz baseline. Other regions, whole-game co
 
 ## Vulkan regression coverage
 
-The [pinned renderer](https://github.com/cat99sky/twilight-princess-hd-recomp/blob/7550439c0092dac7a458b5bd7f341626fe4424fb/docs/yww-vulkan-regression.md) covers depth and stencil planes, volume slices, packed texels and direct stream-output vertex reads in addition to subresource sampling, cache checks and bounded swap pacing. Set WWHD_VK_STREAM_ASYNC=0 to compare with synchronous writeback. Rebuild the runtime after upgrading. The current regression pass used synthetic inputs on Linux software Vulkan. The earlier stage reports above still refer to the development builds.
+The [pinned renderer](https://github.com/cat99sky/twilight-princess-hd-recomp/blob/e08a2e8e3544a864e13ee29dd899c2245846844b/docs/yww-vulkan-regression.md) covers depth and stencil planes, volume slices, packed texels, direct stream-output vertex reads and ordered indexed vertex exports in addition to subresource sampling, cache checks and bounded swap pacing. Indexed draws preserve repeated IDs and can gather from a preceding GPU export. Geometry-stage exports remain unsupported. Strip, fan and quad output counts still need hardware comparisons. Set WWHD_VK_STREAM_ASYNC=0 to compare with synchronous writeback. Rebuild the runtime after upgrading. The current regression pass used synthetic inputs on Linux software Vulkan. The earlier stage reports above still refer to the development builds.
 
 ## Reporting a result
 

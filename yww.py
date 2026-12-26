@@ -13,9 +13,10 @@ ROOT = Path(__file__).resolve().parent
 WORK = ROOT / ".build"
 RUNTIME = WORK / "runtime"
 REMOTE = "https://github.com/cat99sky/twilight-princess-hd-recomp.git"
-REVISION = "7550439c0092dac7a458b5bd7f341626fe4424fb"
-PREVIOUS_REVISION = "3a50a4a12ebbd8dca102565067abb89cdfe9b20d"
+REVISION = "e08a2e8e3544a864e13ee29dd899c2245846844b"
+PREVIOUS_REVISION = "7550439c0092dac7a458b5bd7f341626fe4424fb"
 LEGACY_REVISIONS = (
+    "3a50a4a12ebbd8dca102565067abb89cdfe9b20d",
     "bd8d16b9166bc8ad02eb5f0f17bd335222325fb0",
     "657f057fbd78bbe3e7c596eaccf75103c0238f2a",
 )
