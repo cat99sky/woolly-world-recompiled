@@ -49,7 +49,7 @@ class DriverTests(unittest.TestCase):
                 yww.fetch_runtime()
 
         # A user may skip a release. Only managed detached checkouts move.
-        with patch.multiple(yww, REMOTE=remote.as_uri(), LEGACY_REVISION=versions[0],
+        with patch.multiple(yww, REMOTE=remote.as_uri(), LEGACY_REVISIONS=("unused", versions[0]),
                             REVISION=versions[1]):
             checkout = ["git", "-C", str(self.runtime), "checkout", "-q"]
             subprocess.run(checkout + ["-b", "local", versions[0]], check=True)

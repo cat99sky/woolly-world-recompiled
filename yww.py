@@ -13,9 +13,12 @@ ROOT = Path(__file__).resolve().parent
 WORK = ROOT / ".build"
 RUNTIME = WORK / "runtime"
 REMOTE = "https://github.com/cat99sky/twilight-princess-hd-recomp.git"
-REVISION = "3a50a4a12ebbd8dca102565067abb89cdfe9b20d"
-PREVIOUS_REVISION = "bd8d16b9166bc8ad02eb5f0f17bd335222325fb0"
-LEGACY_REVISION = "657f057fbd78bbe3e7c596eaccf75103c0238f2a"
+REVISION = "7550439c0092dac7a458b5bd7f341626fe4424fb"
+PREVIOUS_REVISION = "3a50a4a12ebbd8dca102565067abb89cdfe9b20d"
+LEGACY_REVISIONS = (
+    "bd8d16b9166bc8ad02eb5f0f17bd335222325fb0",
+    "657f057fbd78bbe3e7c596eaccf75103c0238f2a",
+)
 RPX_SHA256 = "b403574f845cb3375444dbd10a3d6c16bf2e916a36079ef803cfe981caaf0005"
 
 
@@ -42,7 +45,7 @@ def fetch_runtime():
     if subprocess.check_output(git + ["status", "--porcelain"]).strip():
         raise ValueError("Use a clean runtime checkout. Keep local changes in a separate directory.")
     if head.returncode or head.stdout.strip() != REVISION:
-        if not head.returncode and (head.stdout.strip() not in (PREVIOUS_REVISION, LEGACY_REVISION) or
+        if not head.returncode and (head.stdout.strip() not in (PREVIOUS_REVISION, *LEGACY_REVISIONS) or
                 subprocess.run(git + ["symbolic-ref", "-q", "HEAD"], capture_output=True).returncode != 1):
             raise ValueError("Unexpected runtime revision. Move .build/runtime aside and retry.")
         subprocess.run(git + ["fetch", "--depth=1", REMOTE, REVISION], check=True)
