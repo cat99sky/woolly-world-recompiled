@@ -17,6 +17,8 @@ REMOTE = "https://github.com/cat99sky/twilight-princess-hd-recomp.git"
 PATCH_DIR = ROOT / "runtime-patches"
 PATCH_BASE = "2b1a6adba01279d7b0b6e174242db3a117c978e3"
 REVISION = "661056590dcab025df91ca8366575f6b21c9dc20"
+LOCAL_PATCHES = ("07-geometry-raster-and-async.patch",)
+RUNTIME_TREE = "7760c12a5093ebb3fd0864786b1502639d97ba80"
 PREVIOUS_REVISION = "e08a2e8e3544a864e13ee29dd899c2245846844b"
 LEGACY_REVISIONS = (
     "7550439c0092dac7a458b5bd7f341626fe4424fb",
@@ -39,6 +41,28 @@ def verify(game):
     return rpx
 
 
+def check_tree(git, expected, env=None):
+    actual = subprocess.check_output(git + ["write-tree"], text=True, env=env).strip()
+    if actual != expected:
+        raise ValueError(f"Runtime tree mismatch. Replayed {actual}, expected {expected}.")
+
+
+def apply_local_patches(git):
+    """Verify the standalone changes before touching the managed checkout."""
+    with tempfile.TemporaryDirectory(prefix="yww-index-") as folder:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(folder) / "index"))
+        subprocess.run(git + ["read-tree", REVISION], env=env, check=True)
+        for name in LOCAL_PATCHES:
+            subprocess.run(git + ["apply", "--cached", str(PATCH_DIR / name)], env=env, check=True)
+        check_tree(git, RUNTIME_TREE, env)
+    # A detached local commit leaves a clean worktree and requires no Git identity.
+    commit = subprocess.check_output(
+        git + ["-c", "user.name=YWW build", "-c", "user.email=build@example.invalid",
+               "commit-tree", RUNTIME_TREE, "-p", REVISION, "-m", "Apply YWW runtime patches"],
+        text=True).strip()
+    subprocess.run(git + ["checkout", "--detach", commit], check=True)
+
+
 def fetch_runtime():
     WORK.mkdir(exist_ok=True)
     if not RUNTIME.exists():
@@ -49,13 +73,24 @@ def fetch_runtime():
     head = subprocess.run(git + ["rev-parse", "--verify", "HEAD"], capture_output=True, text=True)
     if subprocess.check_output(git + ["status", "--porcelain"]).strip():
         raise ValueError("Use a clean runtime checkout. Keep local changes in a separate directory.")
-    if head.returncode or head.stdout.strip() != REVISION:
-        if not head.returncode and (head.stdout.strip() not in (PREVIOUS_REVISION, *LEGACY_REVISIONS) or
-                subprocess.run(git + ["symbolic-ref", "-q", "HEAD"], capture_output=True).returncode != 1):
+    current = head.stdout.strip()
+    if not head.returncode:
+        detached = subprocess.run(git + ["symbolic-ref", "-q", "HEAD"], capture_output=True)
+        if detached.returncode != 1:
+            raise ValueError("Unexpected runtime branch. Move .build/runtime aside and retry.")
+        if LOCAL_PATCHES and current != REVISION:
+            meta = subprocess.check_output(git + ["show", "-s", "--format=%T %P", "HEAD"], text=True)
+            if meta.split() == [RUNTIME_TREE, REVISION]:
+                print(f"Runtime tree {RUNTIME_TREE}", flush=True)
+                return
+        if current not in (REVISION, PREVIOUS_REVISION, *LEGACY_REVISIONS):
             raise ValueError("Unexpected runtime revision. Move .build/runtime aside and retry.")
+    if current != REVISION:
         subprocess.run(git + ["fetch", "--depth=1", REMOTE, REVISION], check=True)
         subprocess.run(git + ["checkout", "--detach", REVISION], check=True)
-    print(f"Runtime {REVISION}", flush=True)
+    if LOCAL_PATCHES:
+        apply_local_patches(git)
+    print(f"Runtime tree {RUNTIME_TREE}", flush=True)
 
 
 def check_patches():
@@ -69,14 +104,21 @@ def check_patches():
         subprocess.run(git + ["fetch", "--no-tags", "--depth=1", REMOTE, PATCH_BASE, REVISION],
                        check=True)
         subprocess.run(git + ["read-tree", PATCH_BASE], check=True)
-        for patch in series:
+        split = len(series) - len(LOCAL_PATCHES)
+        if split < 0 or tuple(p.name for p in series[split:]) != LOCAL_PATCHES:
+            raise ValueError("Missing or unexpected standalone runtime patches.")
+        for patch in series[:split]:
             print(f"Checking {patch.name}", flush=True)
             subprocess.run(git + ["apply", "--cached", str(patch)], check=True)
-        actual = subprocess.check_output(git + ["write-tree"], text=True).strip()
         expected = subprocess.check_output(git + ["rev-parse", REVISION + "^{tree}"], text=True).strip()
-        if actual != expected:
-            raise ValueError(f"Runtime tree mismatch. Replayed {actual}, expected {expected}.")
-        print(f"{len(series)} patches reproduce {REVISION} (tree {actual}).", flush=True)
+        check_tree(git, expected)
+        for patch in series[split:]:
+            print(f"Checking {patch.name}", flush=True)
+            subprocess.run(git + ["apply", "--cached", str(patch)], check=True)
+        if LOCAL_PATCHES:
+            check_tree(git, RUNTIME_TREE)
+        print(f"{len(series)} patches verified. Runtime tree {RUNTIME_TREE if LOCAL_PATCHES else expected}.",
+              flush=True)
 
 
 def build(game):
@@ -108,7 +150,7 @@ def build(game):
                     "-DCMAKE_BUILD_TYPE=Release", "-DWWHD_RENDERER=VULKAN",
                     f"-DGEN_DIR={generated}"], check=True)
     subprocess.run(["cmake", "--build", str(binary_dir), "--target", "wwhd"], check=True)
-    stamp.write_text(REVISION + "\n", encoding="ascii")
+    stamp.write_text(RUNTIME_TREE + "\n", encoding="ascii")
     print(binary_dir / "wwhd")
 
 
@@ -118,7 +160,7 @@ def run(game, save):
     if not binary.is_file():
         raise ValueError("Build this title first with: python3 yww.py build GAME")
     stamp = binary.parent / "runtime-revision"
-    if not stamp.is_file() or stamp.read_text(encoding="ascii").strip() != REVISION:
+    if not stamp.is_file() or stamp.read_text(encoding="ascii").strip() != RUNTIME_TREE:
         raise ValueError("Runtime changed. Rebuild before playing: python3 yww.py build GAME")
     save.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, WWHD_RPX="pj023.rpx", WWHD_INTERP="0", WWHD_INTERP_FPS="60",

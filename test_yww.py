@@ -16,7 +16,7 @@ class DriverTests(unittest.TestCase):
         self.root = Path(folder.name)
         self.work = self.root / ".build"
         self.runtime = self.work / "runtime"
-        self.enterContext(patch.multiple(yww, WORK=self.work, RUNTIME=self.runtime))
+        self.enterContext(patch.multiple(yww, WORK=self.work, RUNTIME=self.runtime, LOCAL_PATCHES=()))
 
     def test_upgrade_only_clean_managed_checkout(self):
         remote = self.root / "remote"
@@ -94,6 +94,47 @@ class DriverTests(unittest.TestCase):
                 yww.check_patches()
         self.assertEqual(local.read_text(), "local edit")
 
+    def test_standalone_patch_upgrade_and_offline_reuse(self):
+        repo = self.root / "remote"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(repo), "-c", "user.name=test",
+                                            "-c", "user.email=test@example.invalid", *args])
+
+        versions = []
+        for i, content in enumerate(("base", "shared", "standalone")):
+            (repo / "file").write_text(content + "\n")
+            git("add", "file")
+            git("commit", "-qm", content)
+            versions.append(git("rev-parse", "HEAD").decode().strip())
+            if i:
+                (self.root / f"{i}.patch").write_bytes(git("diff", "HEAD^", "HEAD"))
+        tree = git("rev-parse", "HEAD^{tree}").decode().strip()
+        with patch.multiple(yww, REMOTE=repo.as_uri(), PATCH_DIR=self.root, PATCH_BASE=versions[0],
+                            REVISION=versions[1], RUNTIME_TREE=tree):
+            yww.fetch_runtime()
+            tracked = self.runtime / "file"
+            self.assertEqual(tracked.read_text(), "shared\n")
+            with patch.object(yww, "LOCAL_PATCHES", ("2.patch",)):
+                with patch.object(yww, "RUNTIME_TREE", "0" * 40):
+                    for action in (yww.check_patches, yww.fetch_runtime):
+                        with self.assertRaisesRegex(ValueError, "tree mismatch"):
+                            action()
+                self.assertEqual(tracked.read_text(), "shared\n")
+                yww.check_patches()
+                with patch.object(yww, "REMOTE", "offline"):
+                    yww.fetch_runtime()
+                    self.assertEqual(tracked.read_text(), "standalone\n")
+                    yww.fetch_runtime()
+                    tracked.write_text("local edit")
+                    with self.assertRaisesRegex(ValueError, "clean"):
+                        yww.fetch_runtime()
+                    self.assertEqual(tracked.read_text(), "local edit")
+                (self.root / "2.patch").unlink()
+                with self.assertRaisesRegex(ValueError, "Missing"):
+                    yww.check_patches()
+
     def test_rebuild_and_profile(self):
         game = self.root / "game"
         save = self.root / "data/save"
@@ -102,13 +143,13 @@ class DriverTests(unittest.TestCase):
         (output / "wwhd").touch()
         stamp = output / "runtime-revision"
         with patch.object(yww, "verify"), patch.object(os, "chdir"), patch.object(os, "execve") as run:
-            for old in (None, yww.PREVIOUS_REVISION):
+            for old in (None, yww.PREVIOUS_REVISION, yww.REVISION):
                 if old:
                     stamp.write_text(old)
                 with self.assertRaisesRegex(ValueError, "Rebuild"):
                     yww.run(game, save)
             run.assert_not_called()
-            stamp.write_text(yww.REVISION)
+            stamp.write_text(yww.RUNTIME_TREE)
             yww.run(game, save)
             _, args, env = run.call_args.args
             self.assertEqual(args[-2:], ["--save", str(save)])
