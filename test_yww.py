@@ -48,6 +48,18 @@ class DriverTests(unittest.TestCase):
             with patch.object(yww, "REMOTE", "offline"):
                 yww.fetch_runtime()
 
+        # A user may skip a release. Only managed detached checkouts move.
+        with patch.multiple(yww, REMOTE=remote.as_uri(), LEGACY_REVISION=versions[0],
+                            REVISION=versions[1]):
+            checkout = ["git", "-C", str(self.runtime), "checkout", "-q"]
+            subprocess.run(checkout + ["-b", "local", versions[0]], check=True)
+            with self.assertRaisesRegex(ValueError, "Unexpected runtime"):
+                yww.fetch_runtime()
+            self.assertEqual(tracked.read_text(), "before")
+            subprocess.run(checkout + ["--detach", versions[0]], check=True)
+            yww.fetch_runtime()
+            self.assertEqual(tracked.read_text(), "after")
+
     def test_rebuild_and_profile(self):
         game = self.root / "game"
         save = self.root / "data/save"

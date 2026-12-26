@@ -12,6 +12,10 @@ The following observations come from Japanese v32 development builds on SteamOS 
 
 The local build profile targets the 60 Hz baseline. Other regions, whole-game completion, co-op and performance on Steam Deck's integrated GPU have yet to be verified with this profile. The separate 120 Hz development experiment depends on additional motion-timing changes and is outside this build. A 3× internal rendering setting alone does not establish the display's final output resolution or frame rate.
 
+## Vulkan regression coverage
+
+The [pinned renderer](https://github.com/cat99sky/twilight-princess-hd-recomp/blob/3a50a4a12ebbd8dca102565067abb89cdfe9b20d/docs/yww-vulkan-regression.md) adds subresource sampling, CPU/GPU image ownership, shader and texture cache checks, and bounded swap pacing. Rebuild the runtime after upgrading. The current regression pass used synthetic inputs on Linux software Vulkan. The earlier stage reports above still refer to the development builds.
+
 ## Reporting a result
 
 Include the build-driver revision, runtime commit, RPX digest, OS, GPU and driver; specify the world, stage, display mode, render scale and steps to reproduce. For a save regression, describe whether you exited the process and relaunched before loading. For timing, report the scene, sampling interval, frame-time distribution and whether the measurement is a game swap counter or actual presentation. A short, redacted diagnostic excerpt is enough. Keep game files, generated C, saves and GPU captures local.
