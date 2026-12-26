@@ -13,6 +13,23 @@ import yww
 
 
 class PacingTests(unittest.TestCase):
+    def test_effect_counters_require_both_boundaries_and_no_new_compiles(self):
+        def sample(frame, shaders, pipelines):
+            return (f"[vulkan perf] frame {frame} 59.95 fps\n"
+                    f"[gx2] slow swap {frame + 1}: 16.7 ms\n"
+                    f"[vulkan shader disk] hits 0; SPIR-V compiles {shaders} 10.0 ms\n"
+                    f"[vulkan pipelines] creates {pipelines} total 20.0 ms\n")
+
+        start = sample(6600, 30, 25)
+        with redirect_stdout(StringIO()):
+            check_pacing.check_effects(start + sample(7080, 30, 25))
+        with self.assertRaisesRegex(ValueError, "Missing counter"):
+            check_pacing.check_effects(start)
+        with self.assertRaisesRegex(ValueError, "shaders changed"):
+            check_pacing.check_effects(start + sample(7080, 32, 25))
+        with self.assertRaisesRegex(ValueError, "pipelines changed"):
+            check_pacing.check_effects(start + sample(7080, 30, 27))
+
     def test_include_outliers_and_reject_incomplete_logs(self):
         numbers = [*range(490, 541), *range(6601, 9001)]
         times = {518: 6373.7, 6617: 35.6, 6618: 39.1, 6957: 89.0, 7500: 42.0}
@@ -29,6 +46,9 @@ class PacingTests(unittest.TestCase):
         self.assertIn("6373.7 ms at swap 518", result)
         self.assertIn("Swap 6617 took 35.6 ms", result)
         self.assertIn("Swap 6957 took 89.0 ms", result)
+        self.assertIn("Swap 6618 took 39.1 ms", result)
+        for n in (6631, 6639, 6816):
+            self.assertIn(f"Swap {n} took 16.7 ms", result)
         self.assertIn("Peak within five swaps 39.1 ms at 6618", result)
         self.assertIn("4 swaps above 24 ms", result)
 
@@ -156,8 +176,8 @@ class DriverTests(unittest.TestCase):
                     next_tree = git("rev-parse", "HEAD^{tree}").decode().strip()
                     (self.root / "3.patch").write_bytes(git("diff", "HEAD^", "HEAD"))
                     with patch.multiple(yww, LOCAL_PATCHES=("2.patch", "3.patch"),
-                                        RUNTIME_TREE=next_tree, PREVIOUS_TREE=tree):
-                        with patch.object(yww, "PREVIOUS_TREE", "0" * 40):
+                                        RUNTIME_TREE=next_tree, PREVIOUS_TREES=("unused", tree)):
+                        with patch.object(yww, "PREVIOUS_TREES", ("0" * 40,)):
                             with self.assertRaisesRegex(ValueError, "Unexpected runtime"):
                                 yww.fetch_runtime()
                         tracked.write_text("custom build")

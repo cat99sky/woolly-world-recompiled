@@ -1,6 +1,6 @@
 # JP v32 Vulkan frame pacing
 
-Patch 08 targets the first large scene transition and two first-use shader groups in 1-1. It runs only with the `pj023.rpx` profile. Set `WWHD_VK_PREWARM=0` before launch to compare the regular on-demand path. Graphics packs with shader replacements disable warmup.
+Patch 09 extends the [1-1 particle coverage](#patch-09-and-the-four-remaining-1-1-outliers) to a total of 357 pipelines. Patch 08 targets the first large scene transition and two first-use shader groups in 1-1. It runs only with the `pj023.rpx` profile. Set `WWHD_VK_PREWARM=0` before launch to compare the regular on-demand path. Graphics packs with shader replacements disable warmup.
 
 ## How it works
 
@@ -29,9 +29,9 @@ python3 yww.py run GAME --save TEST_SAVE >run.log 2>&1
 python3 check_pacing.py run.log
 ```
 
-Confirm the scene in each capture before comparing numbers. Save progress, game language and startup timing can change the route. The checker reports the peak across swaps 490-540 because the transition can shift by several frames. It also checks the two original samples and lists outliers across 6601-9000. The capture swaps fall outside both windows. To audit reuse separately, enable `WWHD_VK_CPU_ONLY_STATS=1 WWHD_VK_SHADER_KEY_VERIFY=1` and check for zero violations. Verification repeats translations and adds overhead.
+Confirm the scene in each capture before comparing numbers. Save progress, game language and startup timing can change the route. The checker reports the peak across swaps 490-540 because the transition can shift by several frames. It also reports the six tracked samples, checks their neighborhoods and lists outliers across 6601-9000. The capture swaps fall outside both windows. To audit reuse separately, enable `WWHD_VK_CPU_ONLY_STATS=1 WWHD_VK_SHADER_KEY_VERIFY=1` and check for zero violations. Verification repeats translations and adds overhead.
 
-## Hardware results
+## Patch 08 hardware results
 
 SteamOS 3.9.10, Radeon RX 7900 XT, RADV 26.1.99, JP v32, 3x internal resolution (3840x2160), offscreen Vulkan with synthetic input. The numbers are guest swap intervals in milliseconds, rounded to 0.1 ms. They do not measure display presentation or Steam Deck APU performance.
 
@@ -53,3 +53,30 @@ The unmodified standalone tree passed 33 CTest cases and the renderer smoke test
 The timing run used the same standalone binary with verification off. All 347 hints were published by 570. Swaps 6617 and 6957 measured 16.6 and 16.7 ms. Across the 2,400 samples, p95 and p99 were both 16.7 ms. There were four swaps over 24 ms, at 6618 (29.0 ms), 6631 (40.4 ms), 6639 (54.5 ms) and 6816 (25.0 ms). GPU load varied between runs. These results do not establish a locked 60 Hz throughout the stage.
 
 With empty caches and the same standalone binary, the opening peak was 6053.6 ms at swap 512 with warmup disabled and 135.6 ms at swap 514 with warmup enabled. This is a 97.8% reduction in the longest swap in the transition window. Loading and other work can still exceed a frame budget.
+
+## Patch 09 and the four remaining 1-1 outliers
+
+The prior standalone timing run recorded 29.0, 40.4, 54.5 and 25.0 ms at swaps 6618, 6631, 6639 and 6816. On a new cold run with other games absent, the first three measured 16.7 ms each. Only 6816 reproduced, at 25.2 ms. A diagnostic build logged two vertex shader compilations taking 9.9 ms in total and two pipeline creations taking 11.5 ms in total at that swap. The first three spikes have no confirmed cause.
+
+The missing programs were in `content/effect/particle/YsEffect.gfa`. Patch 09 reuses patch 08's Cemu-based translation, stable state replay, compile workers and on-demand fallback. It appends ten particle pipelines seen between the map and 1-1, including the two at 6816. The worker reads 116,097 bytes across ten blocks in the local file. It checks each compressed block and each complete shader range with CRC32. Missing blocks, gaps, bad lengths and checksum mismatches prevent admission of the affected programs. The [GFAC layout](https://www.3dbrew.org/wiki/GFAC) and [gfarch-rs format handling](https://github.com/Swiftshine/gfarch-rs/blob/main/src/lib.rs) provided format references. The bounded byte-pair reader only expands the selected blocks.
+
+### Isolating GPU load
+
+Wait for other games to exit naturally. On the SteamOS test machine the harness waited for an idle period before launching, sampled the user's GPU clients through `/proc` every second and checked kernel logs for AMD GPU resets. Display, Steam and compositor clients stayed running. Discard a run if another game starts or the driver resets. One-second sampling can miss very short activity. Keep the save copy, scripted inputs, render scale and initial cache state identical. Use fresh runtime directories for both cold runs.
+
+For normal timing, run the command above. For an independent diagnostic pass add `WWHD_VK_CPU_ONLY_STATS=1 WWHD_VK_SHADER_KEY_VERIFY=1` to the game environment. Run `python3 check_pacing.py --check-effects run.log` on that second log. It requires matching cumulative synchronous shader and pipeline counts at the 6600 and 7080 samples. The window includes the later particle effect at 7011. Missing counter samples fail the check.
+
+### Isolated JP v32 results
+
+Same hardware, resolution and offscreen route as patch 08. All runs here started with fresh game and Mesa caches. The baseline used a diagnostic build to time misses. The candidate timing run used the standalone patch 09 build with extra verification off.
+
+| Guest swap | Patch 08 diagnostic (ms) | Patch 09 timing (ms) |
+| ---: | ---: | ---: |
+| 6618 | 16.7 | 16.7 |
+| 6631 | 16.7 | 16.6 |
+| 6639 | 16.7 | 16.7 |
+| 6816 | 25.2 | 16.7 |
+
+The 2,400-swap window from 6601 through 9000 had a 16.7 ms p99 in both runs. The maximum fell from 25.2 to 16.9 ms, with no candidate samples above 24 ms. Both earlier problem swaps (6617 and 6957) took 16.7 ms. All 357 pipelines were ready at swap 586. These measurements are specific to the route. The opening still peaked at 134.7 ms and a separate map transition reached 273.6 ms at 4596.
+
+A second cold pass with verification enabled checked 3,744 shader states with zero violations. The on-demand shader and pipeline counters each stayed at 22 from 6600 to 7080. The four tracked outliers all measured 16.7 ms. The timing and verification passes recorded 156 and 157 GPU client samples respectively, with no detected competing game or driver reset. A separate attempt interrupted by another game's launch was excluded. These results cover guest swaps in this part of 1-1. Full-game pacing and display-level frame delivery remain unverified.

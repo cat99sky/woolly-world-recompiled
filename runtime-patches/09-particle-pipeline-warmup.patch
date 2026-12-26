@@ -1,0 +1,325 @@
+diff --git a/runtime/src/gfx/vulkan/draw.cpp b/runtime/src/gfx/vulkan/draw.cpp
+index 526df57871b887d84217456de254bff518023282..e4d71bb2c4cb0f296341518ff0c628ebde1e4ce5 100644
+--- a/runtime/src/gfx/vulkan/draw.cpp
++++ b/runtime/src/gfx/vulkan/draw.cpp
+@@ -12,6 +12,7 @@
+ #include "gx2/gx2_cmd.h"
+ #include "gx2/gx2_regs.h"
+ #include "shaders.h"
++#include "effect_block.h"
+ #include "settings.h"
+ #include "vertex_formats.h"
+ #include "uniform_snapshot.h"
+diff --git a/runtime/src/gfx/vulkan/effect_block.h b/runtime/src/gfx/vulkan/effect_block.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..86e9949e6341ac3fdc572d0af7f27f4dcb460f3d
+--- /dev/null
++++ b/runtime/src/gfx/vulkan/effect_block.h
+@@ -0,0 +1,74 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <span>
++
++namespace gfxvk::effect {
++
++// One independent GFCP byte-pair block. The dictionary covers all 256
++// symbols. Runs above 127 skip literals and then describe one entry.
++// An identity left child denotes a literal. The payload length is big-endian.
++// Only the bounded spans from the trusted warmup table control allocation.
++inline bool decode(std::span<const uint8_t> input, std::span<uint8_t> output) {
++  std::array<uint8_t, 256> left{}, right{};
++  size_t pos = 0, symbol = 0;
++  while (symbol < left.size()) {
++    if (pos == input.size()) return false;
++    unsigned count = input[pos++];
++    if (count > 127) {
++      const size_t end = symbol + count - 127;
++      if (end > left.size()) return false;
++      while (symbol < end) {
++        left[symbol] = uint8_t(symbol);
++        ++symbol;
++      }
++      if (symbol == left.size()) break;
++      count = 0;
++    }
++    if (symbol + count >= left.size()) return false;
++    for (unsigned j = 0; j <= count; ++j, ++symbol) {
++      if (pos == input.size()) return false;
++      left[symbol] = input[pos++];
++      if (left[symbol] != symbol) {
++        if (pos == input.size()) return false;
++        right[symbol] = input[pos++];
++      }
++    }
++  }
++  if (input.size() - pos < 2) return false;
++  const size_t length = (unsigned(input[pos]) << 8) | input[pos + 1];
++  pos += 2;
++  if (length != input.size() - pos) return false;
++
++  // Expand left first. Cycles must exhaust either this stack or the
++  // destination span. No recursion or input-sized allocation.
++  std::array<uint8_t, 256> pending{};
++  size_t depth = 0, written = 0;
++  while (depth || pos < input.size()) {
++    uint8_t code = depth ? pending[--depth] : input[pos++];
++    while (left[code] != code) {
++      if (depth == pending.size()) return false;
++      pending[depth++] = right[code];
++      code = left[code];
++    }
++    if (written == output.size()) return false;
++    output[written++] = code;
++  }
++  return written == output.size();
++}
++
++// A shader can straddle two independently compressed blocks. Append only
++// contiguous bytes and leave gaps detectable even when they contain zeroes.
++inline void collect(std::span<uint8_t> program, size_t start, size_t& filled,
++                    std::span<const uint8_t> block, size_t offset) {
++  const auto next = start + filled;
++  if (filled >= program.size() || next < offset || next - offset >= block.size()) return;
++  const auto slice = block.subspan(next - offset);
++  const auto size = std::min(program.size() - filled, slice.size());
++  std::copy_n(slice.begin(), size, program.begin() + filled);
++  filled += size;
++}
++
++} // namespace gfxvk::effect
+diff --git a/runtime/src/gfx/vulkan/smoke.cpp b/runtime/src/gfx/vulkan/smoke.cpp
+index 613f721f9691114f08f5cdf8c16dff0cf09ca1fe..697be0bcedcf852309414b10a1f37d9173f9e5b5 100644
+--- a/runtime/src/gfx/vulkan/smoke.cpp
++++ b/runtime/src/gfx/vulkan/smoke.cpp
+@@ -4,6 +4,7 @@
+ #include "render_prof.h"
+ #include "write_watch.h"
+ #include "shaders.h"
++#include "effect_block.h"
+ #include "gx2/gx2.h"
+ #include "gx2/gx2_regs.h"
+ #include "Cafe/HW/Latte/ISA/LatteReg.h"
+@@ -34,6 +35,27 @@ extern uint64_t g_stat_full_checks, g_stat_uploads;
+ void request_tv_dump(const std::string&,int);
+ namespace {
+ void require(bool condition,const char* message) { if(!condition)throw std::runtime_error(message); }
++void effect_block_check() {
++  // Nested pairs 0 -> (1,2), 1 -> (3,4). All other symbols are literal.
++  const uint8_t packed[]{1,1,2,3,4,255,130,252,0,1,0};
++  std::array<uint8_t,3> out{};
++  require(effect::decode(packed, out) && out == std::array<uint8_t,3>{3,4,2},
++          "effect block pair expansion");
++  for (size_t n = 0; n < sizeof(packed); ++n)
++    require(!effect::decode({packed,n}, out), "accepted truncated effect block");
++  const uint8_t cycle[]{1,1,2,0,2,255,130,252,0,1,0};
++  require(!effect::decode(cycle, out), "accepted cyclic effect block");
++  require(!effect::decode(packed, {out.data(),2}), "overran short effect block");
++  const uint8_t first[]{0,1,2}, last[]{3,4,5};
++  size_t filled = 0;
++  effect::collect(out, 101, filled, first, 100);
++  effect::collect(out, 101, filled, last, 104);
++  require(filled == 2, "effect block gap was skipped");
++  effect::collect(out, 101, filled, last, 103);
++  require(filled == 3 && out == std::array<uint8_t,3>{1,2,3}, "effect block boundary");
++  fprintf(stderr,"[renderer smoke] effect block bounds, cycles and split programs passed\n");
++}
++
+ void user_surface_check() {
+  const uint32_t desc = mem::host_alloc(sizeof(GX2Surface), 4);
+  auto& surface = *reinterpret_cast<GX2Surface*>(mem::ptr(desc));
+@@ -1592,6 +1614,7 @@ int renderer_smoke_test() {
+   }
+   // Ensure deferred objects left by readback and stack-owned images are actually reclaimed.
+   command_buffer();flush();require(R.garbageBuffers.empty()&&R.garbageImages.empty()&&R.garbageCacheRegions.empty(),"deferred Vulkan resources were not reclaimed");
++  effect_block_check();
+   require(vk::program_hash_smoke_test(),"guest program mutation or reset left a stale hash");
+   save_pipeline_cache();
+   require(!validation_error_count(), "Vulkan validation reported errors");
+diff --git a/runtime/src/gfx/vulkan/warmup.inc b/runtime/src/gfx/vulkan/warmup.inc
+index ccc2622806107d0afb3d022027b47e3534653937..1c413dca492780ce4237d909cc56147267bc41f6 100644
+--- a/runtime/src/gfx/vulkan/warmup.inc
++++ b/runtime/src/gfx/vulkan/warmup.inc
+@@ -2,6 +2,10 @@
+ // VulkanPipelineStableCache, replay graphics state and compile off the draw
+ // path. No embedded shader programs, raw guest addresses or driver binaries.
+ namespace warmup {
++// Programs from the particle archive use decompressed offsets. Ordinary
++// shader files keep their existing archive indices and direct byte ranges.
++constexpr uint32_t effectArchive = UINT32_MAX;
++struct EffectBlock { uint32_t offset, packed, start, bytes, crc; };
+ struct Program { uint32_t archive, offset, bytes, crc; };
+ struct Attribute {
+   uint8_t slot, semantic;
+@@ -19,7 +23,14 @@ struct Hint {
+ // Catch stale spans and invalid layout data during compilation.
+ constexpr bool valid_hints() {
+   for (auto& p : programs)
+-    if (p.archive >= std::size(archives) || p.bytes > 0x100000 || p.bytes % 8) return false;
++    if ((p.archive != effectArchive && p.archive >= std::size(archives)) ||
++        p.bytes > 0x100000 || p.bytes % 8) return false;
++  uint64_t end = 0;
++  for (auto& b : effectBlocks) {
++    if (!b.packed || b.packed > 16384 || !b.bytes || b.bytes > 20000 || b.start < end)
++      return false;
++    end = uint64_t(b.start) + b.bytes;
++  }
+   for (auto& a : attributes)
+     if (a.slot >= 16 || a.rate > 1 || a.swizzle >= 4096) return false;
+   size_t delta = 0;
+@@ -28,6 +39,7 @@ constexpr bool valid_hints() {
+         !h.vs || h.vs >= std::size(programs) || h.ps >= std::size(programs) ||
+         h.changeEnd < delta || h.changeEnd > std::size(changes) ||
+         (h.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
++         h.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP &&
+          h.topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST)) return false;
+     delta = h.changeEnd;
+   }
+@@ -36,6 +48,35 @@ constexpr bool valid_hints() {
+ static_assert(valid_hints());
+ 
+ using Sources = std::array<std::vector<uint8_t>, std::size(programs)>;
++// Runs on the existing archive reader. Only read the independently
++// verifiable blocks needed by the observed 1-1 effects. Never trust sizes
++// in a game file and never pass a partial program to the Latte translator.
++void load_effects(const std::string& root, Sources& data) {
++  std::ifstream file(root + "/content/effect/particle/YsEffect.gfa", std::ios::binary);
++  if (!file) return;
++  std::array<size_t, std::size(programs)> filled{};
++  std::array<uint8_t, 16384> packed;
++  std::array<uint8_t, 20000> decoded;
++  for (size_t i = 1; i < data.size(); ++i)
++    if (programs[i].archive == effectArchive) data[i].resize(programs[i].bytes);
++  for (auto& b : effectBlocks) {
++    file.clear();
++    if (!file.seekg(b.offset).read(reinterpret_cast<char*>(packed.data()), b.packed) ||
++        crc32(0, packed.data(), b.packed) != b.crc ||
++        !effect::decode({packed.data(), b.packed}, {decoded.data(), b.bytes}))
++      continue;
++    for (size_t i = 1; i < data.size(); ++i)
++      if (programs[i].archive == effectArchive)
++        effect::collect(data[i], programs[i].offset, filled[i], {decoded.data(), b.bytes}, b.start);
++  }
++  for (size_t i = 1; i < data.size(); ++i) {
++    const auto& p = programs[i];
++    if (p.archive == effectArchive &&
++        (filled[i] != p.bytes || crc32(0, data[i].data(), p.bytes) != p.crc))
++      data[i].clear();
++  }
++}
++
+ Sources load_sources(std::string root) {
+   Sources data;
+   std::array<std::ifstream, std::size(archives)> files;
+@@ -43,6 +84,7 @@ Sources load_sources(std::string root) {
+     files[i].open(root + "/content/shader/" + archives[i], std::ios::binary);
+   for (size_t i = 1; i < data.size(); ++i) {
+     auto& p = programs[i];
++    if (p.archive == effectArchive) continue;
+     auto& file = files[p.archive];
+     if (!file.is_open()) continue;
+     file.clear();
+@@ -51,6 +93,7 @@ Sources load_sources(std::string root) {
+         crc32(0, data[i].data(), p.bytes) != p.crc)
+       data[i].clear();
+   }
++  load_effects(root, data);
+   return data;
+ }
+ 
+diff --git a/runtime/src/gfx/vulkan/yww_pipeline_hints.inc b/runtime/src/gfx/vulkan/yww_pipeline_hints.inc
+index 1c6f10ee732229d90a9f1ae0cd2dc21e53b737d7..c3ebca9f4a40f2d765131fdea078c6490d7ae4e9 100644
+--- a/runtime/src/gfx/vulkan/yww_pipeline_hints.inc
++++ b/runtime/src/gfx/vulkan/yww_pipeline_hints.inc
+@@ -96,6 +96,14 @@ constexpr Program programs[] = {
+   {4,1327616,5728,0x94f0212d}, {4,1333504,9216,0x692f67ec},
+   {3,1725184,2208,0x2bca0fff}, {5,1696256,7856,0xc4772a29},
+   {5,1664000,7728,0x168028ab}, {6,1146880,1504,0xd5b9288b},
++  // Particle effects from the local JP v32 archive.
++  {effectArchive,6114476,5184,0x71757eae}, {effectArchive,6096300,400,0xb1c30fd4},
++  {effectArchive,6376108,952,0x1bf40c47}, {effectArchive,6367892,400,0x938148e2},
++  {effectArchive,6175016,400,0x1d56e738}, {effectArchive,6094532,1360,0xee995f45},
++  {effectArchive,6089652,400,0x6efae9d1}, {effectArchive,6468244,1432,0x562c60d6},
++  {effectArchive,6762968,5184,0x1d83a07a}, {effectArchive,6458156,4800,0x8724501a},
++  {effectArchive,6309772,1208,0x982d3cec}, {effectArchive,6131716,4928,0x5270a893},
++  {effectArchive,6303520,992,0xaf4a6be5}, {effectArchive,6304920,400,0xda8594b8},
+ };
+ constexpr Attribute attributes[] = {
+   {0,0,0,48,0,2,0,2,2696,0}, {0,1,12,30,0,2,0,2,2824,0},
+@@ -460,6 +468,20 @@ constexpr Attribute attributes[] = {
+   {0,1,8,25,0,0,1,2,1672,-1}, {0,8,20,26,0,0,1,0,1672,-1},
+   {0,9,24,26,0,0,1,0,1672,-1}, {0,4,12,26,0,0,0,0,1672,-1},
+   {0,15,28,26,0,0,0,0,1672,-1}, {0,5,16,15,0,0,0,1,2824,-1},
++  // Particle effects from the local JP v32 archive.
++  {0,5,0,35,0,2,0,2,1672,0}, {5,9,0,35,1,2,0,2,1672,1},
++  {5,8,16,35,1,2,0,2,1672,1}, {5,6,48,35,1,2,0,2,1672,1},
++  {5,7,64,35,1,2,0,2,1672,1}, {5,2,80,35,1,2,0,2,1672,1},
++  {5,3,96,35,1,2,0,2,1672,1}, {5,4,112,35,1,2,0,2,1672,1},
++  {5,0,128,35,1,2,0,2,1672,1}, {5,1,144,35,1,2,0,2,1672,1},
++  {5,10,160,35,1,2,0,2,1672,1}, {0,2,0,35,0,2,0,2,1672,0},
++  {0,1,16,35,0,2,0,2,1672,0}, {0,3,32,35,0,2,0,2,1672,0},
++  {0,0,48,35,0,2,0,2,1672,0}, {0,4,64,35,0,2,0,2,1672,0},
++  {0,5,0,35,0,2,0,2,1672,0}, {5,8,0,35,1,2,0,2,1672,1},
++  {5,7,16,35,1,2,0,2,1672,1}, {5,6,48,35,1,2,0,2,1672,1},
++  {5,2,80,35,1,2,0,2,1672,1}, {5,3,96,35,1,2,0,2,1672,1},
++  {5,4,112,35,1,2,0,2,1672,1}, {5,0,128,35,1,2,0,2,1672,1},
++  {5,1,144,35,1,2,0,2,1672,1}, {5,9,160,35,1,2,0,2,1672,1},
+ };
+ constexpr Change changes[] = {
+   {0x2256,0x13}, {0x2300,0x1b00000c}, {0xa08e,0xffffffff}, {0xa08f,0xf}, {0xa0e1,0x1},
+@@ -1241,6 +1263,29 @@ constexpr Change changes[] = {
+   {0xa194,0x105}, {0xa195,0x104}, {0xa1b1,0x0}, {0xa1b3,0x14000001}, {0xa1b6,0x0},
+   {0xa1e0,0x5040504}, {0xa200,0x49749736}, {0xa202,0xcc0010}, {0xa205,0x280240}, {0xe007,0x0},
+   {0xe00e,0x0}, {0xe015,0x0},
++  // Particle effects from the local JP v32 archive.
++  {0x2256,0x13}, {0xa0e0,0x0}, {0xa0e1,0x1}, {0xa0e3,0x6}, {0xa0e4,0x7},
++  {0xa0e5,0x8}, {0xa0e6,0x9}, {0xa104,0xc}, {0xa185,0xff010009}, {0xa186,0xffffff01},
++  {0xa187,0xffffff06}, {0xa192,0x109}, {0xa193,0x103}, {0xa194,0x104}, {0xa197,0x106},
++  {0xa1b1,0x4}, {0xa1b3,0x14000002}, {0xa200,0x32}, {0xa202,0xcc0100}, {0xa203,0x10},
++  {0xa205,0x2}, {0xa2b5,0x6}, {0xe8c2,0x8000}, {0xe8e5,0x60000}, {0x2256,0x6},
++  {0xa0e2,0x2}, {0xa0e3,0x3}, {0xa0e4,0xff}, {0xa0e5,0xff}, {0xa0e6,0xff},
++  {0xa185,0xff060100}, {0xa186,0xff010206}, {0xa187,0xffffff02}, {0xa192,0x101}, {0xa193,0x106},
++  {0xa194,0x103}, {0xa195,0x106}, {0xa1b3,0x14000003}, {0xa205,0x0}, {0xa2b5,0xa},
++  {0xe8c2,0x28000}, {0xe8e5,0x0}, {0x2256,0x13}, {0xa0e2,0x5}, {0xa0e3,0x6},
++  {0xa0e4,0x7}, {0xa0e5,0x8}, {0xa0e6,0x9}, {0xa185,0xff010009}, {0xa186,0x6070102},
++  {0xa187,0xffff0901}, {0xa192,0x109}, {0xa193,0x102}, {0xa196,0x107}, {0xa1b3,0x14000002},
++  {0xe8c2,0x8000}, {0xe8e5,0x60000}, {0xa192,0x101}, {0xa193,0x109}, {0xa1b3,0x14000003},
++  {0xa1e0,0x1040104}, {0xa185,0xff090100}, {0xa1e0,0x5040504}, {0xa205,0x2}, {0xa0e2,0x2},
++  {0xa0e3,0x3}, {0xa0e4,0x4}, {0xa0e5,0x5}, {0xa0e6,0x6}, {0xa0e7,0x7},
++  {0xa0e8,0x8}, {0xa0e9,0x9}, {0xa185,0xff010009}, {0xa186,0x4070003}, {0xa192,0x109},
++  {0xa193,0x103}, {0xa1b3,0x14000002}, {0xa205,0x0}, {0xa2b5,0x6}, {0xa0e9,0xff},
++  {0xa0e2,0x5}, {0xa0e3,0x6}, {0xa0e4,0x7}, {0xa0e5,0x8}, {0xa0e6,0x9},
++  {0xa0e7,0xff}, {0xa0e8,0xff}, {0xa185,0xff090100}, {0xa186,0xffffff00}, {0xa187,0xffffff02},
++  {0xa192,0x101}, {0xa193,0x109}, {0xa195,0x104}, {0xa196,0x105}, {0xa197,0x107},
++  {0xa1b3,0x14000003}, {0xa1e0,0x1040104}, {0xa2b5,0xa}, {0xa0e6,0xff}, {0xa185,0xff010009},
++  {0xa192,0x109}, {0xa1b3,0x14000002}, {0xa1e0,0x5040504}, {0xa185,0xff090100}, {0xa186,0x7060501},
++  {0xa192,0x101}, {0xa195,0x105}, {0xa196,0x106}, {0xa1b3,0x14000003},
+ };
+ constexpr Hint hints[] = {
+   {0,2,1,2,3,26,0,0,55}, {2,8,3,0,0,0,0,0,78},
+@@ -1417,4 +1462,23 @@ constexpr Hint hints[] = {
+   {632,6,8,6,3,0,0,5,3839}, {625,7,8,6,3,0,0,5,3839},
+   {638,7,8,6,3,0,0,5,3841}, {712,5,53,52,3,26,0,2062,3867},
+   {717,7,157,6,3,0,0,5,3892},
++  // Particle effects from the local JP v32 archive.
++  {724,11,158,159,3,26,0,2062,3916}, {735,5,160,161,4,26,0,2062,3934},
++  {724,11,158,162,3,26,0,2062,3949}, {724,11,163,164,3,26,0,2062,3953},
++  {724,11,165,164,3,26,0,2062,3956}, {724,11,166,159,3,26,0,2062,3971},
++  {740,10,167,159,3,26,0,2062,3972}, {740,10,168,164,3,26,0,2062,3990},
++  {740,10,169,159,3,26,0,2062,3995}, {740,10,170,171,3,26,0,2062,4001},
++};
++
++constexpr EffectBlock effectBlocks[] = {
++  {3351986, 11539, 6078230, 20000, 0xca0786ad},
++  {3363525, 13220, 6098230, 20000, 0x6318af48},
++  {3376745, 6820, 6118230, 14103, 0x75297192},
++  {3383565, 5584, 6132333, 10132, 0x42d0c5bd},
++  {3407090, 13199, 6169985, 20000, 0xeaccb068},
++  {3486043, 13884, 6292785, 20000, 0xe0509c00},
++  {3526785, 12080, 6356642, 20000, 0x94f6c569},
++  {3538865, 12151, 6376642, 20000, 0x9ef2bb55},
++  {3588281, 14079, 6456642, 20000, 0x64900fc6},
++  {3791417, 13541, 6753533, 20000, 0x66fb3b14},
+ };

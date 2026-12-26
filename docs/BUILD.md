@@ -49,6 +49,6 @@ This exercises the patched renderer using software Vulkan. The title-specific tr
 
 ## Reviewing runtime changes
 
-Run `python3 yww.py check-patches` with Git and network access. The command fetches the base and pinned commits into a temporary bare repository, applies the [source patches](../runtime-patches/README.md) to its index and checks two Git trees. Patches 01 through 06 must reproduce the shared revision. Patches 07 and 08 must then produce the standalone tree pinned in `yww.py`. This checks file contents, paths and modes. It leaves the build checkout and saves alone. Run `python3 test_yww.py` for offline driver tests.
+Run `python3 yww.py check-patches` with Git and network access. The command fetches the base and pinned commits into a temporary bare repository, applies the [source patches](../runtime-patches/README.md) to its index and checks two Git trees. Patches 01 through 06 must reproduce the shared revision. Patches 07 through 09 must then produce the standalone tree pinned in `yww.py`. This checks file contents, paths and modes. It leaves the build checkout and saves alone. Run `python3 test_yww.py` for offline driver tests.
 
 Keep the patches, base and runtime pin in sync when updating the shared runtime. Preserve its license and attribution. The normal build already includes the fixes, so applying the patches to `.build/runtime` a second time would fail.
