@@ -45,4 +45,8 @@ SDL_VIDEO_DRIVER=offscreen SDL_VIDEODRIVER=offscreen \
 
 This exercises the shared renderer using software Vulkan. The title-specific translation, physical controller and in-game behavior require a separate check with a supported local copy of the game.
 
-The source distribution contains only the small build driver, license and documentation. Publishing changes to the shared runtime should preserve its license and attribution. Submit the source change or link the upstream PR, and update the pinned revision once the relevant scene has been checked.
+## Reviewing runtime changes
+
+Run `python3 yww.py check-patches` with Git and network access. The command fetches the base and pinned commits into a temporary bare repository, applies the [source patches](../runtime-patches/README.md) to its index and compares the resulting Git tree with the pin. This checks file contents, paths and modes. It leaves the build checkout and saves alone. Run `python3 test_yww.py` for offline driver tests.
+
+Keep the patches, base and runtime pin in sync when updating the shared runtime. Preserve its license and attribution. The normal build already includes the fixes, so applying the patches to `.build/runtime` a second time would fail.

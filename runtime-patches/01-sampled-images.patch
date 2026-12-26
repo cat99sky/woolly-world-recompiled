@@ -1,0 +1,142 @@
+diff --git a/runtime/src/gfx/vulkan/backend.cpp b/runtime/src/gfx/vulkan/backend.cpp
+index fd820aabd851be6e66d8124475a0e7cf56a2464a..f7b51d17b94d62760cfafb2acda9698c516c351c 100644
+--- a/runtime/src/gfx/vulkan/backend.cpp
++++ b/runtime/src/gfx/vulkan/backend.cpp
+@@ -55,6 +55,8 @@ namespace gx2 { uint64_t flips_presented(); void checkpoint_vulkan_caches(); }
+ 
+ namespace gfxvk {
+ Renderer R;
++static bool nullSampledImages = false;
++bool null_sampled_images_enabled() { return nullSampledImages; }
+ namespace {
+ bool perf_enabled() {
+   static const bool enabled = std::getenv("WWHD_VK_STATS") != nullptr;
+@@ -1936,6 +1938,12 @@ static void init_device(std::vector<const char *> extensions,
+   // VkPhysicalDeviceVulkan12Features: Vulkan 1.2 devices and newer
+   const bool vulkan12 = deviceApi >= VK_API_VERSION_1_2;
+   void **tail = &features.pNext;
++  VkPhysicalDeviceRobustness2FeaturesEXT robustness2{
++      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
++  if (has_extension(des, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) {
++    *tail = &robustness2;
++    tail = &robustness2.pNext;
++  }
+   if (vulkan12) {
+     *tail = &available12;
+     tail = &available12.pNext;
+@@ -1984,6 +1992,15 @@ static void init_device(std::vector<const char *> extensions,
+   f13.dynamicRendering = fdr.dynamicRendering = VK_TRUE;
+   void *chain = R.dynamicRenderingKHR ? static_cast<void *>(&fdr) : &f13;
+   tail = R.dynamicRenderingKHR ? &fdr.pNext : &f13.pNext;
++  VkPhysicalDeviceRobustness2FeaturesEXT enabledRobustness2{
++      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
++  nullSampledImages = robustness2.nullDescriptor == VK_TRUE;
++  if (nullSampledImages) {
++    de.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
++    enabledRobustness2.nullDescriptor = VK_TRUE;
++    *tail = &enabledRobustness2;
++    tail = &enabledRobustness2.pNext;
++  }
+   if (vulkan12) {
+     *tail = &enabled12;
+     tail = &enabled12.pNext;
+diff --git a/runtime/src/gfx/vulkan/backend.h b/runtime/src/gfx/vulkan/backend.h
+index 25ffc16b4e1324e1f99c32ee816c16a3d9561a71..e953f6d22348f6b94cfab07e0ec1462ebc2fe7d1 100644
+--- a/runtime/src/gfx/vulkan/backend.h
++++ b/runtime/src/gfx/vulkan/backend.h
+@@ -190,6 +190,7 @@ Surface* depth_target(const uint32_t*,uint32_t* slice=nullptr);
+ Surface* surface_from_color_buffer(uint32_t,uint32_t* firstSlice=nullptr,uint32_t* numSlices=nullptr);
+ Surface* surface_from_depth_buffer(uint32_t,uint32_t* firstSlice=nullptr,uint32_t* numSlices=nullptr);
+ Surface* sampled_texture(const uint32_t*,bool);
++bool null_sampled_images_enabled();
+ void upload_surface(Surface*);
+ void resample(Surface*,Surface*,uint32_t slices,float uMax=1,float vMax=1,uint32_t dstW=0,uint32_t dstH=0);
+ // scaled depth copies: blitted where the device can, else drawn (surfaces.cpp, issue #72);
+diff --git a/runtime/src/gfx/vulkan/draw.cpp b/runtime/src/gfx/vulkan/draw.cpp
+index 56be38b1d4c33213f78f16ff7bd6849bcfe707c9..a0669488c904bfb8c1dceeea08e72c600095a6a3 100644
+--- a/runtime/src/gfx/vulkan/draw.cpp
++++ b/runtime/src/gfx/vulkan/draw.cpp
+@@ -1699,10 +1699,36 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
+     if (binding < 0)
+       continue;
+     const uint32_t *words = r + texbase + unit * 7;
++    uint32_t samplerId = sh->dec->textureUnitSamplerAssignment[unit];
++    if (samplerId >= 18)
++      throw std::runtime_error("missing texture sampler");
++    if (imageCount >= imageInfos.size())
++      throw std::runtime_error("stage image descriptor capacity exceeded");
++    const uint32_t* samplerWords = r + REGADDR::SQ_TEX_SAMPLER_WORD0_0 +
++                                    ((sh->vertex ? 18 : 0) + samplerId) * 3;
++    auto &info = imageInfos[imageCount++];
++    auto &write = appendWrite(rankPlan.textures[unit]);
++    write.dstBinding = binding;
++    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
++    write.pImageInfo = &info;
+     auto *s = sampled_texture(words,
+                               sh->dec->textureUsesDepthCompare[unit]);
+-    if (!s)
+-      throw std::runtime_error("missing sampled texture");
++    if (!s) {
++      const bool supported = null_sampled_images_enabled();
++      static unsigned reports = 0;
++      if (reports < 8) {
++        ++reports;
++        LOG("[vulkan] unbound sampled image frame=%llu stage=%s shader=%016llX unit=%u binding=%d action=%s",
++            (unsigned long long)(R.frame + 1), sh->vertex ? "vs" : "ps",
++            (unsigned long long)sh->key, unit, binding, supported ? "null-descriptor" : "skip-draw");
++      }
++      if (!supported) return {};
++      // The guest left the resource unbound. A combined descriptor still
++      // requires a valid sampler even when robustness2 permits a null view.
++      info = {sampler(samplerWords, sh->dec->textureUsesDepthCompare[unit], false, false),
++              VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
++      continue;
++    }
+     upload_surface(s);
+     int scaleOffset = sh->uniforms.offset_texScale[unit];
+     if (scaleOffset >= 0 && size_t(scaleOffset) + 8 <= supportUniforms.size()) {
+@@ -1721,15 +1747,6 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
+                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                        VK_ACCESS_SHADER_READ_BIT);
+-    uint32_t samplerId = sh->dec->textureUnitSamplerAssignment[unit];
+-    if (samplerId >= 18)
+-      throw std::runtime_error("missing texture sampler");
+-    uint32_t samplerBase = sh->vertex ? 18 : 0;
+-    if (imageCount >= imageInfos.size())
+-      throw std::runtime_error("stage image descriptor capacity exceeded");
+-    auto &info = imageInfos[imageCount++];
+-    const uint32_t* samplerWords = r + REGADDR::SQ_TEX_SAMPLER_WORD0_0 +
+-                                    (samplerBase + samplerId) * 3;
+     info = {sampler(samplerWords, sh->dec->textureUsesDepthCompare[unit],
+                    s->fmt.kind != FormatInfo::FLOAT,
+                    !s->gpuWritten && s->mips > 1),
+@@ -1745,10 +1762,6 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
+           s->sx, s->sy, unsigned(s->gpuWritten), static_cast<unsigned long long>(s->writeSeq),
+           unsigned(aliases), words[0], words[1], words[2], words[3], words[4], words[5], words[6]);
+     }
+-    auto &write = appendWrite(rankPlan.textures[unit]);
+-    write.dstBinding = binding;
+-    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+-    write.pImageInfo = &info;
+   }
+   rprof::mark(rprof::kTextures);
+   VkDescriptorBufferInfo streamOutInfo{};
+@@ -1897,6 +1910,7 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
+     if (span.bytes) memcpy(output + span.storageOffset, mem::ptr(span.guest), span.bytes);
+ 
+   auto stage = bind_stage(r, vs, p.sets[0], p.dynamicUniforms, 1, 1, colors, nullptr, nullptr, drawId, &capture);
++  if (!stage.set) return "unbound-sampled-image";
+   const auto cmd = command_buffer();
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
+   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, 1, &stage.set,
+@@ -2324,7 +2338,9 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
+   FeedbackStatsProbe feedbackProbe;
+   auto* probe=feedback_stats_enabled()?&feedbackProbe:nullptr;
+   auto vres = bind_stage(r, vs, p.sets[0], p.dynamicUniforms, sx, sy, colors, depth, probe, drawId);
++  if (!vres.set) return skipped("unbound-vertex-sampled-image");
+   auto pres = bind_stage(r, ps, p.sets[1], p.dynamicUniforms, sx, sy, colors, depth, probe, drawId);
++  if (!pres.set) return skipped("unbound-pixel-sampled-image");
+   // Texture uploads, feedback copies, and sampling transitions above may have
+   // ended the previous pass. Reuse only its exact active attachment set.
+   bool reusePass = R.rendering && R.passTracked && R.passColors == colors &&

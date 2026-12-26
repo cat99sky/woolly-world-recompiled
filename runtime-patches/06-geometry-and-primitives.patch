@@ -1,0 +1,1395 @@
+diff --git a/CREDITS.md b/CREDITS.md
+index 4dde75b96a80dfcaa97148c33ab89eb7cb406892..972d5e9275c5a015bb36ab46e0d78703ae879f12 100644
+--- a/CREDITS.md
++++ b/CREDITS.md
+@@ -7,7 +7,7 @@
+ ## YWW Vulkan updates
+ 
+ - [ZeldaWWHDRecomp v0.6.2](https://github.com/ZeldaWWHDRecomp/ZeldaWWHDRecomp/tree/0ba6a4bc62fd3ea931bd253b61f4296dc55ee391/runtime/src/gfx/vulkan) contributors, MPL-2.0. Imported interval_index.h, program_hash_cache.h, sampler_filtering.h, attachment_view_usage.h, validation_diagnostics.h and texture_budget.h with their tests (budget cases extracted from artistic_mips_test.cpp). Adapted the footprint checks and shader program write tracking to this renderer.
+-- [Cemu Latte](https://github.com/cemu-project/Cemu/tree/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte) provided the behavioral reference for mip and layer ranges, image reuse, sampler LOD and stream-out range forwarding. The indexed export pass follows [LatteIndices](https://github.com/cemu-project/Cemu/blob/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte/Core/LatteIndices.cpp) for index formats and adapts the bundled LatteDecompilerEmitGLSL.cpp to keep guest vertex IDs separate from ordered storage writes. The Vulkan overlay path also uses the bundled LatteAddrLib for micro and macro tile addressing.
++- [Cemu Latte](https://github.com/cemu-project/Cemu/tree/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte) provided the behavioral reference for mip and layer ranges, image reuse, sampler LOD and stream-out range forwarding. The indexed export pass follows [LatteIndices](https://github.com/cemu-project/Cemu/blob/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte/Core/LatteIndices.cpp) for index formats and adapts the bundled LatteDecompilerEmitGLSL.cpp to keep guest vertex IDs separate from ordered storage writes. The geometry stream path adapts the bundled LatteGSCopyShaderParser and geometry decompiler, following [GX2SetGeometryShader](https://github.com/cemu-project/Cemu/blob/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/OS/libs/gx2/GX2_shader_legacy.cpp#L81) for program and register binding. See also the [AMD R700 instruction reference](https://www.amd.com/system/files/TechDocs/R700-Family_Instruction_Set_Architecture.pdf#page=111) for emission and cut instructions. The Vulkan overlay path also uses the bundled LatteAddrLib for micro and macro tile addressing.
+ 
+ ## How this was made
+ 
+diff --git a/docs/yww-vulkan-regression.md b/docs/yww-vulkan-regression.md
+index e7fdb16c487ece5714de4256da83d784c4800beb..a4a0053a3502abc5f0a8138518de6e832e73e4c9 100644
+--- a/docs/yww-vulkan-regression.md
++++ b/docs/yww-vulkan-regression.md
+@@ -34,17 +34,36 @@ Install Khronos validation layers for these commands. The isolated swap check ne
+ 
+ ## Stream output lifetime
+ 
+-The [Cemu range forwarding design](https://github.com/cemu-project/Cemu/blob/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte/Core/LatteStreamoutGPU.cpp#L138) is adapted to coherent Vulkan storage buffers. The renderer advances GX2 offsets at issue, submits the export with shader-to-vertex and shader-to-host dependencies and tracks up to three producers on the single graphics queue. An aligned, fully covered vertex range binds the same buffer. Its storage stays live until the consuming submission retires. At most four idle buffers of up to 16 MiB each are retained.
++The [Cemu range forwarding design](https://github.com/cemu-project/Cemu/blob/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte/Core/LatteStreamoutGPU.cpp#L138) is adapted to coherent Vulkan storage buffers. For known output sizes the renderer advances GX2 offsets at issue, submits the export with shader-to-vertex and shader-to-host dependencies and tracks up to three producers on the single graphics queue. An aligned, fully covered vertex range binds the same buffer. Its storage stays live until the consuming submission retires. At most four idle buffers of up to 16 MiB each are retained.
+ 
+ Partial or ambiguous ranges, overlapping CPU consumers, DrawDone, snapshot drains, swap, fences and worker batch completion publish pending results in order. The newest producer fence covers the earlier ones. An explicit CPU overwrite preserves the announced subrange. Guest code must still synchronize before reading GPU results. When the index buffer itself overlaps an unpublished result, publish it before decoding its words on the CPU.
+ 
+ ### Indexed vertex exports
+ 
+-The discard pass uses the existing index converter for little- and big-endian 16- and 32-bit words. It removes enabled restart markers before applying the signed base. The working model emits one record per remaining index per instance in guest order. This is a software regression target. In particular, strip, fan and quad counts still need Wii U capture comparisons. The raster pass retains its original draw topology.
++The discard pass uses the existing index converter for little- and big-endian 16- and 32-bit words. It removes enabled restart markers before applying the signed base. Each restart-delimited run emits complete independent primitives. The output preserves repeated vertices, alternates triangle strip winding and discards incomplete tails. Each slot clips at a whole primitive. The model follows [Vulkan transform feedback](https://docs.vulkan.org/spec/latest/chapters/vertexpostproc.html#vertexpostproc-transform-feedback) for assembly and the local Cemu-derived raster conversion for quads. Wii U captures are still needed to verify hardware parity.
++
++| Input run with n vertices | Records per instance |
++| --- | --- |
++| Points | n |
++| Independent lines or triangles | n rounded down to a multiple of 2 or 3 |
++| Line strip or loop | 2(n-1) or 2n when n is at least 2 |
++| Triangle strip or fan | 3(n-2) when n is at least 3 |
++| Quads | 6 per complete group of 4 |
++| Quad strip | 6 per additional pair after the first pair |
++
++A four-corner rectangle follows the existing quad convention. The raster pass retains its original draw topology.
+ 
+ A consecutive range uses the normal vertex bindings. For a reordered or repeated range, vertex-rate attributes are gathered into a compact upload. A negative vertices-per-instance uniform tells the bundled Latte emitter to read the biased guest ID for R0.x from a storage-buffer prefix. Export addresses still use dense invocation IDs. Instance-rate bindings retain their own indexing. Word-aligned, fully forwarded gathers use batched GPU copies and a transfer-to-vertex barrier. Other gathers use guest memory after resolving overlaps.
+ 
+-Run `--renderer-smoke` with vertex stores enabled. The synthetic GX2 packets exercise a translated Latte program, all four encodings, repeated indices, signed bases, restart-only draws, consecutive markers, two instances, masked writes and independent output slot capacities. A 131-record chain crosses the copy batch limit and checks that async forwarding adds no CPU publish. Repeat with `WWHD_VK_STREAM_ASYNC=0` and `WWHD_NO_RENDER_THREAD=1` to check fallback bytes. Invalid index addresses, unsupported types and out-of-range fetches must leave both cursors unchanged. Geometry-stage exports, mixed input rates within a binding, instance divisors other than one and devices without vertex stores remain unsupported.
++Run `--renderer-smoke` with vertex stores enabled. The synthetic GX2 packets exercise a translated Latte program, all four encodings, repeated indices, signed bases, restart-only draws, consecutive markers, two instances, masked writes and independent output slot capacities. A 131-record chain crosses the copy batch limit and checks that async forwarding adds no CPU publish. Repeat with `WWHD_VK_STREAM_ASYNC=0` and `WWHD_NO_RENDER_THREAD=1` to check fallback bytes. Invalid index addresses, unsupported types and out-of-range fetches must leave both cursors unchanged. Mixed input rates within a binding, instance divisors other than one and devices without vertex stores remain unsupported.
++
++### Geometry stream output
++
++The Vulkan discard pass uses the bundled Cemu ES, GS and copy shader parsers. GX2 geometry mode binds the vertex program in ES and the copy program in VS. The pipeline uses the actual input primitive and binds GS descriptors in set 1. The variant key includes all three programs, fetch state, output mode, ring parameters and stream strides. The smoke test changes programs in place and checks recovery after invalid descriptors.
++
++Straight-line point shaders and single complete line or triangle shaders can write directly into the existing asynchronous stream buffer. For other programs, each invocation has a separate window of values, validity words and emit/cut markers. The worker resolves that submission before returning the actual GX2 offsets. It assembles each strip independently, preserving guest padding and ignoring unused ring capacity. This fallback can wait for the GPU.
++
++The geometry fixture covers direct and GX2RBuffer program pointers, point, line and triangle inputs, indexed and sequential draws, two instances, two copy destinations, standalone cuts, emit-and-cut, incomplete output and slot clipping. Check for both geometry pass messages. Devices without geometry shaders or vertex stores cannot run this fixture. The scope is Vulkan stream output in GX2 scenario G with direct R0 input selectors. Geometry rasterization, adjacency, ES passthrough and Metal geometry support are outside this path.
+ 
+ ### Forwarding controls
+ 
+diff --git a/runtime/src/gfx/vulkan/backend.cpp b/runtime/src/gfx/vulkan/backend.cpp
+index 152798546b1b4d4c72d7d9be844c07bb98832a97..c4401a1f460435b2145a4d556484d004983acaeb 100644
+--- a/runtime/src/gfx/vulkan/backend.cpp
++++ b/runtime/src/gfx/vulkan/backend.cpp
+@@ -685,9 +685,8 @@ static ImageSourceScope image_source_scope(VkImageLayout layout, bool narrow) {
+       return {VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+     case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+-      // Current image consumers are VS/PS only. Add any future compute or
+-      // input-attachment consumers here before using this opt-in path for them.
+-      return {VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++      return {VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
++                  (R.enabledFeatures.geometryShader ? VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT : 0u),
+               VK_ACCESS_SHADER_READ_BIT};
+     default: break; // GENERAL/self-copy and unknown layouts remain conservative.
+     }
+@@ -2005,6 +2004,7 @@ static void init_device(std::vector<const char *> extensions,
+   enabled.largePoints = available.largePoints;
+   enabled.dualSrcBlend = available.dualSrcBlend;
+   enabled.logicOp = available.logicOp;
++  enabled.geometryShader = available.geometryShader;
+   enabled.vertexPipelineStoresAndAtomics = available.vertexPipelineStoresAndAtomics;
+   R.enabledFeatures = enabled;
+   VkPhysicalDeviceVulkan13Features f13{
+diff --git a/runtime/src/gfx/vulkan/draw.cpp b/runtime/src/gfx/vulkan/draw.cpp
+index 71604ec91dd8c691179e788b963a80aff76ab8f4..57050c8cf8bd500d70b174eb5f9a0d366a965f53 100644
+--- a/runtime/src/gfx/vulkan/draw.cpp
++++ b/runtime/src/gfx/vulkan/draw.cpp
+@@ -583,9 +583,13 @@ bool pipeline_lookaside_enabled() {
+ }
+ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
+                    LatteFetchShader *fs, VkPrimitiveTopology topology,
+-                   const std::array<Surface *, 8> &colors, Surface *depth) {
++                   const std::array<Surface *, 8> &colors, Surface *depth, vk::Shader* gs = nullptr) {
+   if(preparation_stats_enabled())++R.cpuPreparation.pipelineLookups;
+-  const PipelineKey key = pipeline_key(r, vs, ps, fs, topology, colors, depth);
++  auto key = pipeline_key(r, vs, ps, fs, topology, colors, depth);
++  if (gs) {
++    key.reserved = 2; // ES + GS discard, no fragment stage
++    key.ps = gs->pipelineId;
++  }
+   std::array<VkFormat, 8> formats{};
+   uint32_t ncolor = 0;
+   for (int i = 0; i < 8; i++) {
+@@ -618,7 +622,8 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
+   if (auto it = pipelines.find(key); it != pipelines.end())
+     return remember(it->second);
+   Pipeline p;
+-  vk::Shader *shaders[] = {vs, ps};
++  vk::Shader *shaders[] = {vs, gs ? gs : ps};
++  const auto secondStage = gs ? VK_SHADER_STAGE_GEOMETRY_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+   uint32_t uniformBindings = 0;
+   for (auto *shader : shaders) {
+     if (!shader) continue;
+@@ -633,7 +638,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
+   const auto uniformType = p.dynamicUniforms
+       ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+       : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+-  const int stageCount = ps ? 2 : 1;
++  const int stageCount = shaders[1] ? 2 : 1;
+   for (int st = 0; st < stageCount; st++) {
+     auto &m = shaders[st]->mapping;
+     std::vector<VkDescriptorSetLayoutBinding> b;
+@@ -641,7 +646,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
+       if (i >= 0)
+         b.push_back(
+             {uint32_t(i), t, 1,
+-             VkShaderStageFlags(st ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT),
++             VkShaderStageFlags(st ? secondStage : VK_SHADER_STAGE_VERTEX_BIT),
+              nullptr});
+     };
+     add(m.uniformVarsBufferBindingPoint, uniformType);
+@@ -673,7 +678,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
+              "shader module");
+     stages[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+     stages[i].stage =
+-        i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
++        i ? secondStage : VK_SHADER_STAGE_VERTEX_BIT;
+     stages[i].module = modules[i];
+     stages[i].pName = "main";
+   }
+@@ -1565,6 +1570,10 @@ struct StreamOutCapture {
+   struct Span { uint32_t guest = 0, bytes = 0, storageOffset = 0; int32_t shaderBaseBytes = 0; };
+   std::array<Span, LATTE_NUM_STREAMOUT_BUFFER> slots{};
+   Buffer storage{};
++  // Variable GS exports resolve before this draw returns because the next GX2 command
++  // can observe the actual number of emitted vertices through the cursors.
++  uint32_t* geometryRegs = nullptr;
++  uint32_t maxEmits = 0, invocations = 0;
+   int32_t verticesPerInstance = 0; // negative for a guest vertex ID table at SSBO word zero
+   // Mapped coherent storage. The producer and direct vertex consumers own separate fences.
+ };
+@@ -1701,6 +1710,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
+   else
+     supportUniforms.clear();
+   uint32_t block =
++      sh->geometry ? mmSQ_GS_UNIFORM_BLOCK_START :
+       sh->vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
+   for (int i = 0; i < 16; i++)
+     if (m.uniformBuffersBindingPoint[i] >= 0) {
+@@ -1715,7 +1725,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
+       if (addr) rprof::guest_read(rprof::kUpUbo, addr, size);
+     }
+   rprof::mark(rprof::kUniforms);
+-  uint32_t texbase = sh->vertex ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS
++  uint32_t texbase = sh->geometry ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS : sh->vertex ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS
+                                 : REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS;
+   for (int i = 0; i < sh->dec->textureUnitListCount; i++) {
+     uint32_t unit = sh->dec->textureUnitList[i];
+@@ -1731,7 +1741,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
+     if (imageCount >= imageInfos.size())
+       throw std::runtime_error("stage image descriptor capacity exceeded");
+     const uint32_t* samplerWords = r + REGADDR::SQ_TEX_SAMPLER_WORD0_0 +
+-                                    ((sh->vertex ? 18 : 0) + samplerId) * 3;
++                                    ((sh->geometry ? 36 : sh->vertex ? 18 : 0) + samplerId) * 3;
+     auto &info = imageInfos[imageCount++];
+     auto &write = appendWrite(rankPlan.textures[unit]);
+     write.dstBinding = binding;
+@@ -1772,8 +1782,8 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
+                 : sampled_texture_view(s, words);
+     if (!aliases)
+       transition_image(s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+-                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+-                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
++                           (R.enabledFeatures.geometryShader ? VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT : 0),
+                        VK_ACCESS_SHADER_READ_BIT);
+     info = {sampler(samplerWords, sh->dec->textureUsesDepthCompare[unit],
+                    s->fmt.kind != FormatInfo::FLOAT,
+@@ -1892,7 +1902,8 @@ void submit_exports(const StreamOutCapture& capture, uint32_t vs, bool trace) {
+   VkMemoryBarrier visible{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+   visible.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+   visible.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+-  vkCmdPipelineBarrier(command_buffer(), VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
++  const auto source = capture.maxEmits ? VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT : VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
++  vkCmdPipelineBarrier(command_buffer(), source,
+                        VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, 1, &visible, 0, nullptr, 0, nullptr);
+   const auto slot = R.activeSubmission;
+@@ -1902,42 +1913,94 @@ void submit_exports(const StreamOutCapture& capture, uint32_t vs, bool trace) {
+   pendingExports[exportCount++] = {capture, allocation, slot, R.submissions[slot].serial, vs, trace, false};
+   ++R.streamSubmissions;
+   R.streamBytes += capture.storage.size;
+-  if (!streamBatch || !async_stream_enabled() || exportCount == pendingExports.size())
++  if (capture.geometryRegs || !streamBatch || !async_stream_enabled() || exportCount == pendingExports.size())
+     finish_stream_output();
+ }
+ 
+-// Follow Cemu's LatteIndices byte order. Keep one record per
+-// non-restart occurrence, before raster-only topology expansion. A native
+-// indexed draw could reuse an invocation for duplicates and race SSBO writes.
++// Emit independent primitives in the same winding as LatteIndices and the
++// raster converter. Restart and GS cuts delimit runs, including short tails.
++uint32_t stream_width(uint32_t prim) {
++  switch (prim) {
++    case 1: return 1;
++    case 2: case 3: case 0x12: return 2;
++    case 4: case 5: case 6: case 0x11: case 0x13: case 0x14: return 3;
++    default: return 0;
++  }
++}
++
++template<typename Emit>
++void assemble_stream(uint32_t prim, uint32_t count, Emit emit) {
++  switch (prim) {
++    case 1: case 2: case 4:
++      for (uint32_t i = 0, end = count - count % stream_width(prim); i < end; ++i) emit(i);
++      break;
++    case 3: case 0x12:
++      for (uint32_t i = 1; i < count; ++i) { emit(i-1); emit(i); }
++      if (prim == 0x12 && count >= 2) { emit(count-1); emit(0); }
++      break;
++    case 5: case 6:
++      for (uint32_t i = 2; i < count; ++i) {
++        if (prim == 5) { emit(0); emit(i-1); }
++        else { emit(i-2+(i&1)); emit(i-1-(i&1)); }
++        emit(i);
++      }
++      break;
++    case 0x11: case 0x13:
++      for (uint32_t i = 0; i + 3 < count; i += 4) {
++        emit(i); emit(i+1); emit(i+2); emit(i); emit(i+2); emit(i+3);
++      }
++      break;
++    case 0x14:
++      for (uint32_t i = 0; i + 3 < count; i += 2) {
++        emit(i); emit(i+1); emit(i+2); emit(i+1); emit(i+3); emit(i+2);
++      }
++      break;
++  }
++}
++
+ struct ExportIndices {
+   std::vector<uint32_t> ids;
+   uint32_t maximum = 0;
+   bool gathered = false;
+ };
+-const char* decode_export_indices(const uint32_t* regs, uint32_t type, uint32_t address,
+-                                  uint32_t count, int32_t base, ExportIndices& plan) {
+-  if (type != 0 && type != 1 && type != 4 && type != 9) return "index-type";
+-  const uint64_t bytes = uint64_t(count) * ((type == 0 || type == 4) ? 2 : 4);
+-  if (address < 0x10000 || uint64_t(address) + bytes > (1ull << 32)) return "index-range";
+-  if (count > R.properties.limits.maxStorageBufferRange / 4) return "storage-range";
+-  resolve_stream_range(address, bytes);
+-  // Point conversion only changes endianness and width. Remove the raw
+-  // restart value before adding a signed base, keeping real UINT32_MAX distinct.
+-  vk::convert_indices(mem::ptr(address), 1, count, type, false, 0, plan.ids);
+-  const bool restart = (regs[mmVGT_MULTI_PRIM_IB_RESET_EN] & 1) != 0;
++
++const char* decode_export_indices(const uint32_t* regs, uint32_t prim, uint32_t type,
++                                  uint32_t address, uint32_t count, int32_t base, ExportIndices& plan) {
++  const auto limit = R.properties.limits.maxStorageBufferRange / 4;
++  if (count > limit) return "storage-range";
++  static thread_local std::vector<uint32_t> words;
++  if (address) {
++    if (type != 0 && type != 1 && type != 4 && type != 9) return "index-type";
++    const uint64_t bytes = uint64_t(count) * ((type == 0 || type == 4) ? 2 : 4);
++    if (address < 0x10000 || uint64_t(address) + bytes > (1ull << 32)) return "index-range";
++    resolve_stream_range(address, bytes);
++    vk::convert_indices(mem::ptr(address), 1, count, type, false, 0, words);
++  }
++  const bool restart = address && (regs[mmVGT_MULTI_PRIM_IB_RESET_EN] & 1);
+   const uint32_t marker = regs[REGADDR::VGT_MULTI_PRIM_IB_RESET_INDX];
+-  size_t n = 0;
++  plan.ids.clear();
+   plan.maximum = 0;
+   plan.gathered = false;
+-  for (uint32_t value : plan.ids) {
+-    if (restart && value == marker) continue;
+-    const int64_t biased = int64_t(value) + base;
+-    if (biased < 0 || biased > INT32_MAX) return "index-base";
+-    if (n && biased != int64_t(plan.ids.front()) + int64_t(n)) plan.gathered = true;
+-    plan.ids[n++] = uint32_t(biased);
+-    plan.maximum = std::max(plan.maximum, uint32_t(biased));
+-  }
+-  plan.ids.resize(n);
++  for (uint32_t start = 0; start < count;) {
++    uint32_t end = count;
++    if (restart) {
++      end = start;
++      while (end < count && words[end] != marker) ++end;
++    }
++    const char* error = nullptr;
++    assemble_stream(prim, end-start, [&](uint32_t i) {
++      if (error) return;
++      const auto n = plan.ids.size();
++      if (n >= limit) { error = "storage-range"; return; }
++      const int64_t biased = int64_t(address ? words[start+i] : start+i) + base;
++      if (biased < 0 || biased > INT32_MAX) { error = "index-base"; return; }
++      if (n && biased != int64_t(plan.ids.front()) + int64_t(n)) plan.gathered = true;
++      plan.ids.push_back(uint32_t(biased));
++      plan.maximum = std::max(plan.maximum, uint32_t(biased));
++    });
++    if (error) return error;
++    start = end + 1;
++  }
+   return nullptr;
+ }
+ 
+@@ -1997,22 +2060,32 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
+     return value && !strcmp(value, "0");
+   }();
+   if (disabled || !R.enabledFeatures.vertexPipelineStoresAndAtomics) return "device-disabled";
+-  if (regs[REGADDR::VGT_GS_MODE] & 3) return "geometry-stage";
+-  if (prim != 1 && prim != 2 && prim != 3 && prim != 4 && prim != 6 &&
+-      !(indexAddr && (prim == 5 || prim == 0x11 || prim == 0x12 || prim == 0x13 || prim == 0x14)))
+-    return "primitive";
++  const bool geometry = regs[REGADDR::VGT_GS_MODE] & 3;
++  if (geometry) {
++    if (!R.enabledFeatures.geometryShader) return "geometry-device";
++    if ((regs[REGADDR::VGT_GS_MODE] & 7) != 3) return "geometry-mode";
++    const auto item = regs[mmSQ_GS_VERT_ITEMSIZE];
++    const auto ring = regs[mmSQ_GSVS_RING_ITEMSIZE] & 0x7fff;
++    if (!item || item > ring || regs[mmVGT_GS_OUT_PRIM_TYPE] > 2) return "geometry-ring";
++  }
++  const auto width = stream_width(prim);
++  if (!width || (prim == 0x11 && count != 4)) return "primitive";
+   static thread_local ExportIndices indices;
+-  if (indexAddr) {
+-    if (const char* error = decode_export_indices(regs, indexType, indexAddr, count, int32_t(firstVertex), indices))
++  const bool assembled = indexAddr || (prim != 1 && prim != 2 && prim != 4);
++  if (assembled) {
++    if (const char* error = decode_export_indices(regs, prim, indexType, indexAddr, count, int32_t(firstVertex), indices))
+       return error;
+-    if (indices.ids.empty()) return nullptr;
+     count = uint32_t(indices.ids.size());
+-    firstVertex = indices.gathered ? 0 : indices.ids.front();
+-    // Only this discard pass uses points. The normal pass keeps its original
+-    // indices, topology, primitive restart and base vertex.
+-    prim = 1;
+-  }
+-  const bool gather = indexAddr && indices.gathered;
++    if (count) firstVertex = indices.gathered ? 0 : indices.ids.front();
++  } else {
++    count -= count % width;
++  }
++  if (!count) return nullptr;
++  // A real GS receives assembled input primitives. Only vertex-only stores
++  // need dense IDs because they write one record per vertex occurrence.
++  const bool gather = !geometry && assembled && indices.gathered;
++  const bool indexedES = geometry && assembled && indices.gathered;
++  prim = geometry ? (width == 3 ? 4 : width) : 1;
+   if (uint64_t(firstVertex) + uint64_t(count) * instances > INT32_MAX) return "vertex-count";
+ 
+   static thread_local std::array<uint32_t, gx2::kNumRegs> shaderRegs;
+@@ -2023,30 +2096,53 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
+   uint64_t fsKey = 0;
+   auto* fs = vk::get_fetch_shader(r, &fsKey, R.frame);
+   if (!fs) return "missing-fetch";
+-  auto* vs = vk::translate(r, true, fs, fsKey, R.frame);
++  auto* pair = geometry ? vk::geometry_stream(r, fs, fsKey) : nullptr;
++  if (geometry && (!pair || !pair->es.ready() || !pair->gs.ready() || !pair->maxVertices ||
++      pair->maxVertices > R.properties.limits.maxGeometryOutputVertices ||
++      4ull * (pair->es.dec->ringParameterCount + 1) > R.properties.limits.maxGeometryInputComponents))
++    return "geometry-unavailable";
++  auto* vs = geometry ? &pair->es : vk::translate(r, true, fs, fsKey, R.frame);
++  auto* gs = geometry ? &pair->gs : nullptr;
+   if (!vs || !vs->ready()) return "shader-unavailable";
+-  if (vs->mapping.tfStorageBindingPoint < 0) return "no-exports";
++  auto* writer = geometry ? gs : vs;
++  if (writer->mapping.tfStorageBindingPoint < 0) return "no-exports";
+ 
+   StreamOutCapture capture;
++  const auto outputWidth = geometry ? regs[mmVGT_GS_OUT_PRIM_TYPE] + 1 : width;
++  uint64_t vertices = uint64_t(count) * instances;
+   capture.verticesPerInstance = gather ? -int32_t(count) : int32_t(count);
+-  const VkDeviceSize idBytes = gather ? VkDeviceSize(count) * sizeof(uint32_t) : 0;
++  const bool compact = geometry && !pair->direct;
++  if (geometry) {
++    if (compact) capture.geometryRegs = const_cast<uint32_t*>(regs);
++    capture.maxEmits = pair->maxVertices;
++    capture.invocations = uint32_t(vertices / width);
++    capture.verticesPerInstance = count / width; // GS input primitives per instance
++    vertices = uint64_t(capture.invocations) * capture.maxEmits;
++  }
++  // Prefix contains one emission flag per GS record or one guest ID per VS input.
++  const VkDeviceSize idBytes = compact ? vertices * 4 : gather ? VkDeviceSize(count) * 4 : 0;
++  if (idBytes > R.properties.limits.maxStorageBufferRange) return "storage-range";
+   VkDeviceSize storageSize = idBytes;
+   for (uint32_t slot = 0; slot < capture.slots.size(); ++slot) {
+-    if (!vs->dec->streamoutBufferWriteMask[slot]) continue;
++    if (!writer->dec->streamoutBufferWriteMask[slot]) continue;
+     const uint64_t base = uint64_t(regs[mmVGT_STRMOUT_BUFFER_BASE_0 + slot * 4]) << 8;
+     const uint64_t capacity = uint64_t(regs[mmVGT_STRMOUT_BUFFER_SIZE_0 + slot * 4]) << 2;
+     const uint64_t stride = uint64_t(regs[mmVGT_STRMOUT_VTX_STRIDE_0 + slot * 4]) << 2;
+     const uint32_t cursor = regs[mmVGT_STRMOUT_BUFFER_OFFSET_0 + slot * 4];
+     if (!stride || base < 0x10000 || base + capacity > (1ull << 32) || cursor > capacity || (cursor & 3))
+       return "target-range";
+-    const uint64_t vertices = uint64_t(count) * instances;
+-    if (vertices > R.properties.limits.maxStorageBufferRange / stride) return "storage-range";
+-    const uint64_t bytes = vertices * stride;
+-    const uint64_t firstBytes = uint64_t(firstVertex) * stride;
++    const auto recordBytes = compact ? 2 * stride : stride;
++    if (vertices > R.properties.limits.maxStorageBufferRange / recordBytes) return "storage-range";
++    const uint64_t bytes = vertices * recordBytes;
++    const uint64_t firstBytes = geometry ? 0 : uint64_t(firstVertex) * stride;
+     if (bytes > R.properties.limits.maxStorageBufferRange - storageSize ||
+         storageSize + bytes > INT32_MAX || firstBytes > INT32_MAX)
+       return "storage-range";
+-    capture.slots[slot] = {uint32_t(base + cursor), uint32_t(std::min(bytes, ((capacity - cursor) / stride) * stride)),
++    const auto primitiveBytes = stride * outputWidth;
++    const auto writable = ((capacity - cursor) / primitiveBytes) * primitiveBytes;
++    // A GS triangle strip can write more output records than raw emits.
++    const auto publishBytes = compact ? writable : std::min(bytes, writable);
++    capture.slots[slot] = {uint32_t(base + cursor), uint32_t(publishBytes),
+                            uint32_t(storageSize), int32_t(int64_t(storageSize) - int64_t(firstBytes))};
+     storageSize += bytes;
+   }
+@@ -2057,12 +2153,12 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
+     const auto base = mmSQ_VTX_ATTRIBUTE_BLOCK_START + group.attributeBufferIndex * 7;
+     const uint64_t size = uint64_t(r[base + 1]) + 1;
+     if (r[base] < 0x10000 || uint64_t(r[base]) + size > (1ull << 32)) return "vertex-range";
+-    if (indexAddr) {
++    if (assembled || geometry) {
+       const auto trim = binding_trim_metadata(r, vs, group);
+       if (!trim.supported) return "vertex-layout";
+       if (!trim.rate) continue;
+       const bool perVertex = *trim.rate == LatteConst::VertexFetchType2::VERTEX_DATA;
+-      const uint64_t maxIndex = perVertex ? indices.maximum : instances - 1;
++      const uint64_t maxIndex = perVertex ? (assembled ? indices.maximum : firstVertex + count - 1) : instances - 1;
+       if (maxIndex * trim.stride + trim.attributeEnd > size) return "vertex-range";
+       if (gather && perVertex && trim.stride) {
+         const auto stride = export_stride(trim);
+@@ -2075,27 +2171,41 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
+   }
+ 
+   std::array<Surface*, 8> colors{};
+-  auto& p = pipeline(r, vs, nullptr, fs, primitive_topology(prim), colors, nullptr);
++  auto& p = pipeline(r, vs, nullptr, fs, primitive_topology(prim), colors, nullptr, gs);
+   if (!p.pipeline) return "pipeline";
+   end_encoder();
+   // Seed only after earlier writers of the destination have published.
+   for (const auto& span : capture.slots)
+     if (span.bytes) resolve_stream_range(span.guest, span.bytes);
+   capture.storage = stream_scratch(storageSize);
+-  seed_stream_output(capture);
++  if (compact) memset(capture.storage.mapped, 0, storageSize);
++  else seed_stream_output(capture);
+   if (gather) memcpy(capture.storage.mapped, indices.ids.data(), idBytes);
+ 
+-  auto stage = bind_stage(r, vs, p.sets[0], p.dynamicUniforms, 1, 1, colors, nullptr, nullptr, drawId, &capture);
++  auto stage = bind_stage(r, vs, p.sets[0], p.dynamicUniforms, 1, 1, colors, nullptr, nullptr, drawId,
++                          geometry ? nullptr : &capture);
+   if (!stage.set) return "unbound-sampled-image";
++  StageResources geom{};
++  if (gs) {
++    geom = bind_stage(r, gs, p.sets[1], p.dynamicUniforms, 1, 1, colors, nullptr, nullptr, drawId, &capture);
++    if (!geom.set) return "unbound-geometry-image";
++  }
+   const auto cmd = command_buffer();
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
+   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, 1, &stage.set,
+                           stage.dynamicOffsetCount, stage.dynamicOffsets.data());
++  if (gs)
++    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 1, 1, &geom.set,
++                            geom.dynamicOffsetCount, geom.dynamicOffsets.data());
++  if (indexedES) {
++    auto index = snapshot(indices.ids.data(), size_t(count) * sizeof(uint32_t), 4);
++    vkCmdBindIndexBuffer(cmd, index.buffer, index.offset, VK_INDEX_TYPE_UINT32);
++  }
+   for (const auto& group : fs->bufferGroups) {
+     const auto base = mmSQ_VTX_ATTRIBUTE_BLOCK_START + group.attributeBufferIndex * 7;
+     const auto trim = binding_trim_metadata(regs, vs, group);
+     const VertexExtent extent{true, trim.rate == LatteConst::VertexFetchType2::INSTANCE_DATA
+-                                    ? instances - 1 : firstVertex + count - 1};
++                                    ? instances - 1 : indexedES ? indices.maximum : firstVertex + count - 1};
+     const uint32_t copied = trim.supported
+         ? vertex_prefix_size(r[base + 1] + 1, trim.stride, trim.attributeEnd, extent) : r[base + 1] + 1;
+     UploadSlice slice;
+@@ -2115,10 +2225,12 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
+   const VkRect2D scissor{{0, 0}, {1, 1}};
+   vkCmdSetViewport(cmd, 0, 1, &viewport);
+   vkCmdSetScissor(cmd, 0, 1, &scissor);
+-  vkCmdDraw(cmd, count, instances, firstVertex, 0);
++  if (indexedES) vkCmdDrawIndexed(cmd, count, instances, 0, 0, 0);
++  else vkCmdDraw(cmd, count, instances, firstVertex, 0);
+   vkCmdEndRendering(cmd);
+-  submit_exports(capture, regs[mmSQ_PGM_START_VS], drawId != 0);
++  submit_exports(capture, regs[geometry ? mmSQ_PGM_START_GS : mmSQ_PGM_START_VS], drawId != 0);
+   if (indexAddr) ++R.indexedExports;
++  if (compact) return nullptr; // actual emission counts were published by the fence consumer
+   // GX2 observes advancement when the draw is issued, not on CPU writeback.
+   for (size_t slot = 0; slot < capture.slots.size(); ++slot)
+     if (capture.slots[slot].bytes)
+@@ -2196,6 +2308,42 @@ void stream_batch(bool enabled) {
+   if (!enabled) finish_stream_output();
+   streamBatch = enabled;
+ }
++// Each GS invocation owns a disjoint window. Its flags are zero for unused
++// capacity, one for EMIT and two for EMIT_CUT. Never join two invocations.
++static void publish_geometry(const StreamOutCapture& capture) {
++  auto* regs = capture.geometryRegs;
++  const auto* words = static_cast<const uint32_t*>(capture.storage.mapped);
++  const auto mode = regs[mmVGT_GS_OUT_PRIM_TYPE];
++  const auto prim = mode == 0 ? 1u : mode == 1 ? 3u : 6u;
++  std::array<uint32_t, LATTE_NUM_STREAMOUT_BUFFER> written{};
++  for (uint32_t invocation = 0; invocation < capture.invocations; ++invocation) {
++    const auto first = invocation * capture.maxEmits;
++    const auto end = first + capture.maxEmits;
++    for (auto start = first; start < end && words[start];) {
++      auto next = start + 1;
++      while (next < end && words[next-1] == 1 && words[next]) ++next;
++      assemble_stream(prim, next - start, [&](uint32_t i) {
++        for (size_t slot = 0; slot < written.size(); ++slot) {
++          const auto& span = capture.slots[slot];
++          if (written[slot] >= span.bytes) continue;
++          const auto stride = regs[mmVGT_STRMOUT_VTX_STRIDE_0 + slot*4];
++          const auto* src = words + span.storageOffset/4 + size_t(start+i) * stride * 2;
++          auto* dst = mem::ptr(span.guest + written[slot]);
++          for (uint32_t j = 0; j < stride; ++j)
++            if (src[2*j+1]) memcpy(dst + 4*j, src + 2*j, 4);
++          written[slot] += 4*stride;
++        }
++      });
++      start = next;
++    }
++  }
++  for (size_t slot = 0; slot < written.size(); ++slot) {
++    if (!written[slot]) continue;
++    regs[mmVGT_STRMOUT_BUFFER_OFFSET_0 + slot*4] += written[slot];
++    invalidate(7, capture.slots[slot].guest, written[slot]);
++  }
++}
++
+ static void publish_exports(uint64_t preserveBegin, uint64_t preserveEnd) {
+   if (!exportCount) return;
+   const auto& newest = pendingExports[exportCount - 1];
+@@ -2217,7 +2365,8 @@ static void publish_exports(uint64_t preserveBegin, uint64_t preserveEnd) {
+   for (size_t i = 0; i < exportCount; ++i) {
+     auto& pending = pendingExports[i];
+     const auto* output = static_cast<const uint8_t*>(pending.capture.storage.mapped);
+-    for (size_t j = 0; j < pending.capture.slots.size(); ++j) {
++    if (pending.capture.geometryRegs) publish_geometry(pending.capture);
++    else for (size_t j = 0; j < pending.capture.slots.size(); ++j) {
+       const auto& span = pending.capture.slots[j];
+       if (!span.bytes) continue;
+       auto* guest = mem::ptr(span.guest);
+@@ -2467,6 +2616,8 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
+     }
+     return skipped("rasterizer-disabled");
+   }
++  // The copy program is not a standalone raster vertex shader.
++  if (r[REGADDR::VGT_GS_MODE] & 3) return skipped("geometry-raster");
+   if (streamOutWritten && r[mmVGT_STRMOUT_EN]) {
+     // The separate stream-out submission already ran the vertex exports.
+     static thread_local std::array<uint32_t, gx2::kNumRegs> rasterRegs;
+diff --git a/runtime/src/gfx/vulkan/shaders.cpp b/runtime/src/gfx/vulkan/shaders.cpp
+index 8689cb84ea8222cb545020e05fbe2f043b1c4972..bcf66c8f4fb97f640a771cfe1e607c7b68782b34 100644
+--- a/runtime/src/gfx/vulkan/shaders.cpp
++++ b/runtime/src/gfx/vulkan/shaders.cpp
+@@ -516,7 +516,7 @@ bool decompile(Shader& shader, const uint32_t* regs, bool vertex, LatteFetchShad
+         shader.error = "Vulkan renderer was not selected before shader translation"; return false;
+     }
+     if ((regs[Latte::REGADDR::VGT_GS_MODE] & 3) != 0) {
+-        shader.error = "geometry shaders are not implemented by this Vulkan backend"; return false;
++        shader.error = "geometry rasterization is unavailable outside the stream pass"; return false;
+     }
+     if (vertex && !fetch) { shader.error = "vertex shader has no fetch program"; return false; }
+     LatteShader_UpdatePSInputs(const_cast<uint32_t*>(regs));
+@@ -635,14 +635,13 @@ void verify_key(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, uint
+ 
+ void select_renderer() { g_renderer = std::make_unique<VulkanRenderer>(); }
+ 
+-std::vector<uint32_t> compile_glsl(const std::string& source, bool vertex, std::string* error) {
++static std::vector<uint32_t> compile_stage(const std::string& source, EShLanguage stage, std::string* error) {
+     static std::once_flag init;
+     static bool initialized = false;
+     std::call_once(init, [] { initialized = glslang::InitializeProcess(); });
+     if (error) error->clear();
+     auto fail = [&](const std::string& reason) { if (error) *error = reason; return std::vector<uint32_t>{}; };
+     if (!initialized) return fail("glslang initialization failed");
+-    EShLanguage stage = vertex ? EShLangVertex : EShLangFragment;
+     glslang::TShader shader(stage);
+     const char* text = source.c_str();
+     shader.setStrings(&text, 1);
+@@ -703,6 +702,80 @@ DescriptorRankPlan make_descriptor_rank_plan(const LatteDecompilerShaderResource
+     return plan;
+ }
+ 
++std::vector<uint32_t> compile_glsl(const std::string& source, bool vertex, std::string* error) {
++    return compile_stage(source, vertex ? EShLangVertex : EShLangFragment, error);
++}
++
++static std::unordered_map<uint64_t, std::unique_ptr<GeometryPair>> geometryPairs;
++
++GeometryPair* geometry_stream(const uint32_t* regs, LatteFetchShader* fetch, uint64_t fetchKey) {
++    // The copy program is part of the GS interface. Include all three programs,
++    // even when guest code has replaced one in-place during the same frame.
++    struct Program { uint8_t* data; uint32_t bytes; };
++    Program programs[3]{};
++    uint64_t key = legacy_state_hash(regs, fetchKey, true);
++    unsigned index = 0;
++    for (auto start : {mmSQ_PGM_START_ES, mmSQ_PGM_START_GS, mmSQ_PGM_START_VS}) {
++        const uint64_t address = uint64_t(regs[start]) << 8;
++        const uint64_t size = uint64_t(regs[start + 1]) << 3;
++        if (!size || size > 0x100000 || address < 0x10000 || address + size > (1ull << 32)) return nullptr;
++        resolve_stream_range(address, size);
++        auto data = ppc_ptr(uint32_t(address));
++        key = hash_bytes(data, size, key ^ size);
++        programs[index++] = {data, uint32_t(size)};
++    }
++    for (auto reg : {mmVGT_GS_OUT_PRIM_TYPE, mmSQ_GS_VERT_ITEMSIZE, mmSQ_GSVS_RING_ITEMSIZE})
++        key = hash_bytes(regs + reg, 4, key);
++    // Texture addresses may change every draw. Only dimension, interpretation
++    // and format specialize generated code, just as for vertex textures.
++    for (uint32_t unit = 0; unit < LATTE_NUM_MAX_TEX_UNITS; ++unit) {
++        const auto* tex = regs + REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS + unit * 7;
++        const uint32_t properties[] = {(tex[0] & 7) | (tex[4] & 0x300), tex[1] & 0x3F00000};
++        key = hash_bytes(properties, sizeof(properties), key);
++    }
++    auto& cached = geometryPairs[key];
++    if (cached) return cached.get();
++    cached = std::make_unique<GeometryPair>();
++    auto& pair = *cached;
++    LatteShader_UpdatePSInputs(const_cast<uint32_t*>(regs));
++    LatteDecompilerOptions options;
++    options.strictMul = options.usesGeometryShader = options.useTFViaSSBO = true;
++    for (auto* stage : {&pair.es, &pair.gs}) {
++        const bool gs = stage == &pair.gs;
++        stage->vertex = !gs;
++        stage->geometry = gs;
++        stage->key = stage->pipelineId = key ^ (gs ? 0x4753ull : 0x4553ull);
++        LatteDecompilerOutput_t out{};
++        auto* state = const_cast<uint32_t*>(regs);
++        if (gs) {
++            LatteDecompiler_DecompileGeometryShader(key, state, programs[1].data, programs[1].bytes,
++                programs[2].data, programs[2].bytes, pair.es.dec->ringParameterCount, options, &out);
++            pair.direct = out.geometryDirect;
++            pair.maxVertices = out.geometryMaxVertices;
++        } else {
++            LatteDecompiler_DecompileVertexShader(key, state, programs[0].data, programs[0].bytes, fetch, options, &out);
++        }
++        if (!out.shader || out.shader->hasError || !out.shader->strBuf_shaderSource ||
++            (gs != (out.resourceMappingVK.tfStorageBindingPoint >= 0))) {
++            free_decompiler(out.shader);
++            stage->error = "invalid geometry stream interface";
++            break;
++        }
++        stage->dec = FinishDecompiledShader(out);
++        stage->mapping = out.resourceMappingVK;
++        stage->uniforms = out.uniformOffsetsVK;
++        stage->descriptorRanks = make_descriptor_rank_plan(stage->mapping, *stage->dec);
++        stage->glsl = stage->dec->strBuf_shaderSource->c_str();
++        stage->spirv = compile_stage(stage->glsl, gs ? EShLangGeometry : EShLangVertex, &stage->error);
++        if (!stage->ready()) {
++            fprintf(stderr, "[vk] stream %s compilation failed: %s\n", gs ? "GS" : "ES", stage->error.c_str());
++            if (getenv("WWHD_VK_DUMP_GS")) fprintf(stderr, "%s\n", stage->glsl.c_str());
++            break;
++        }
++    }
++    return &pair;
++}
++
+ LatteFetchShader* get_fetch_shader(const uint32_t* regs, uint64_t* keyOut, uint64_t frame) {
+     ++stats.fetchLookups;
+     if (keyOut) *keyOut = 0;
+@@ -1040,7 +1113,8 @@ void pack_uniforms_into(const uint32_t* regs, const Shader& shader,
+     auto put = [&](int offset, float value) { copy(offset, &value, sizeof value); };
+     auto bitsf = [](uint32_t value) { float result; memcpy(&result, &value, 4); return result; };
+     uint32_t aluBase = mmSQ_ALU_CONSTANT0_0 + (shader.vertex ? 0x400 : 0);
+-    uint32_t blockBase = shader.vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
++    uint32_t blockBase = shader.geometry ? mmSQ_GS_UNIFORM_BLOCK_START :
++                         shader.vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
+     if (offsets.offset_remapped >= 0) {
+         for (const auto& entry : shader.dec->list_remappedUniformEntries_register)
+             copy(offsets.offset_remapped + entry.mappedIndexOffset, regs + aluBase + entry.indexOffset / 4, 16);
+@@ -1106,6 +1180,11 @@ void reset_shader_memoization() {
+ 
+ void clear_shader_cache() {
+     for (auto& [key, shader] : shaders) free_decompiler(shader->dec);
++    for (auto& [key, pair] : geometryPairs) {
++        free_decompiler(pair->es.dec);
++        free_decompiler(pair->gs.dec);
++    }
++    geometryPairs.clear();
+     shaders.clear();
+     variants.clear();
+     programUses.clear();
+diff --git a/runtime/src/gfx/vulkan/shaders.h b/runtime/src/gfx/vulkan/shaders.h
+index af26e24788550ee4a5e597ced2c6a759e7acd0d1..919aa67464418c59b56fde99c97e76e77cffe519 100644
+--- a/runtime/src/gfx/vulkan/shaders.h
++++ b/runtime/src/gfx/vulkan/shaders.h
+@@ -23,6 +23,7 @@ DescriptorRankPlan make_descriptor_rank_plan(const LatteDecompilerShaderResource
+ struct Shader {
+     uint64_t key = 0;
+     uint64_t pipelineId = 0;  // equal for shaders with identical SPIR-V and resource mapping
++    bool geometry = false;
+     bool vertex = false;
+     LatteDecompilerShader* dec = nullptr;
+     LatteDecompilerShaderResourceMapping mapping;
+@@ -34,6 +35,13 @@ struct Shader {
+     std::string error;
+     bool ready() const { return dec && !spirv.empty() && error.empty(); }
+ };
++// Stream-only pipelines use ES in set 0 and GS in set 1.
++struct GeometryPair {
++    Shader es, gs;
++    bool direct = false;
++    uint32_t maxVertices = 0;
++};
++GeometryPair* geometry_stream(const uint32_t* regs, LatteFetchShader* fetch, uint64_t fetchKey);
+ bool program_hash_smoke_test();
+ void select_renderer();
+ // Pass the renderer frame to revalidate program bytes once per frame. Omitting
+diff --git a/runtime/src/gfx/vulkan/smoke.cpp b/runtime/src/gfx/vulkan/smoke.cpp
+index 12cc1e4a2aac5e3facd63676d06fd115eb28f9bb..77f96a8ca38c31b0ea703b344ce1e0df203ce5f9 100644
+--- a/runtime/src/gfx/vulkan/smoke.cpp
++++ b/runtime/src/gfx/vulkan/smoke.cpp
+@@ -615,6 +615,110 @@ vk_check(vkCreateSampler(R.device,&si,nullptr,&objects.sampler),"sampler");
+  fprintf(stderr,"[renderer smoke] generated GLSL triangle/readback passed (%zu red pixels)\n",red);
+  return pixels[center];
+ }
++// Feed an actual Latte ES, GS and copy program to the renderer. The ES
++// exports R0.xyzw. The GS reads each input through VFETCH and emits a
++// programmable sequence. The copy program routes one parameter to two slots.
++void geometry_stream_check(uint32_t* r, uint32_t indices, uint32_t out0, uint32_t out1) {
++ if(!R.enabledFeatures.geometryShader) {
++    fprintf(stderr,"[renderer smoke] no geometry shader support, skipping geometry exports\n");
++    return;
++ }
++ const auto alloc=[] { auto p=mem::host_alloc(4096,256);memset(mem::ptr(p),0,4096);return p; };
++ const auto es=alloc(),gs=alloc(),copy=alloc(),obj=alloc(),vs=alloc();
++ const uint32_t esProgram[]={0xc0000000u,(0x26u<<23)|(1u<<21)|0xf003u};
++ memcpy(mem::ptr(es),esProgram,sizeof(esProgram));
++ st32(vs+0xd0,sizeof(esProgram));st32(vs+0xd4,es);st32(vs+0xd8,2);
++ gx2::bind_vertex_shader_regs(r,vs);
++ constexpr uint32_t xyzw=(1u<<12)|(2u<<15)|(3u<<18);
++ const uint32_t copyProgram[]={4,2u<<23,1u<<15,(0x20u<<23)|0x9003u,
++                                1u<<15,(0x21u<<23)|(1u<<21)|0x1000u,0,0,0x9f40,xyzw|1,0,0};
++ memcpy(mem::ptr(copy),copyProgram,sizeof(copyProgram));
++ st32(obj+8,3);st32(obj+20,4);st32(obj+72,3);
++ st32(obj+0x50,gs);st32(obj+0x88,32);st32(obj+0x8c,1);
++ st32(obj+0x90,24);st32(obj+0x94,4);
++ // GX2RBuffer form for the copy shader, direct program pointer for the GS.
++ st32(obj+0xb4,4);st32(obj+0xb8,std::size(copyProgram));st32(obj+0xbc,copy);
++ const auto load=[](uint32_t p) {uint32_t value;memcpy(&value,mem::ptr(p),4);return value;};
++ const auto run=[&](uint32_t input,uint32_t mode,std::vector<int> sequence,
++                    std::vector<uint32_t> expected,bool indexed=true) {
++    const uint32_t width=input==1?1:input==2?2:3;
++    const uint16_t ids[]={5,2,7,4,1,6};
++    memcpy(mem::ptr(indices),ids,sizeof(ids));
++    std::vector<uint32_t> prog={0,(1u<<23)|((width-1)<<10)};
++    unsigned emit=0;
++    for(int id:sequence) {
++        // Negative entries emit and cut. A zero is a standalone cut.
++        if(id)prog.insert(prog.end(),{0xc0000000u|(uint32_t(std::abs(id))<<15)|(4*emit++),(0x26u<<23)|0xf003u});
++        prog.insert(prog.end(),{0,(id>0?0x15u:id<0?0x16u:0x17u)<<23});
++    }
++    prog.back()|=1u<<21;
++    while(prog.size()%4)prog.push_back(0);
++    prog[0]=prog.size()/2;
++    for(unsigned i=0;i<width;++i)prog.insert(prog.end(),{0x9f40u|(i<<24),xyzw|(i+1),0,0});
++    memcpy(mem::ptr(gs),prog.data(),prog.size()*4);
++    st32(obj+4,mode);st32(obj+0x4c,prog.size()*4);
++    gx2::bind_geometry_shader_regs(r,obj);
++    require(r[mmSQ_PGM_START_ES]==es/256 && r[mmSQ_PGM_START_GS]==gs/256 &&
++            r[mmSQ_PGM_START_VS]==copy/256 && r[mmSQ_PGM_START_VS+1]==sizeof(copyProgram)/8 &&
++            r[mmVGT_STRMOUT_VTX_STRIDE_0]==6,"GX2 geometry shader registers");
++    memset(mem::ptr(out0),0xa5,4096);memset(mem::ptr(out1),0xa5,4096);
++    r[mmVGT_STRMOUT_BUFFER_BASE_0]=out0>>8;r[mmVGT_STRMOUT_BUFFER_OFFSET_0]=8;
++    r[mmVGT_STRMOUT_BUFFER_BASE_1]=out1>>8;r[mmVGT_STRMOUT_BUFFER_OFFSET_1]=4;
++    r[mmVGT_STRMOUT_BUFFER_SIZE_0]=1024;r[mmVGT_STRMOUT_BUFFER_SIZE_1]=8;
++    const uint32_t packet[]={gx2::OP_DRAW_INDEXED|(6u<<8),0xc0000000u|input,2*width,0,indices,1,2};
++    const uint32_t plain[]={gx2::OP_DRAW|(4u<<8),0xc0000000u|input,2*width,1,2};
++    const auto resolves=R.streamResolves;
++    if(indexed)gx2::execute(packet,std::size(packet));else gx2::execute(plain,std::size(plain));
++    const bool direct=mode==0 || sequence.size()==mode+1;
++    if(async_stream_enabled() && direct && !expected.empty())
++        require(stream_output_pending() && resolves==R.streamResolves,"fixed GS export forced CPU wait");
++    const auto n=expected.size()*4;
++    const auto capacity=7/(mode+1)*(mode+1);
++    require(r[mmVGT_STRMOUT_BUFFER_OFFSET_0]==8+24*n,"geometry output count");
++    require(r[mmVGT_STRMOUT_BUFFER_OFFSET_1]==4+4*std::min<size_t>(n,capacity),"geometry clipped count");
++    finish_stream_output();
++    for(unsigned i=0;i<n;++i) {
++        auto p=out0+8+24*i;
++        auto idx=(i/expected.size()%2)*width+expected[i%expected.size()];
++        auto value=1+(indexed?ids[idx]:idx);
++        require(load(p)==value && load(p+12)==i/(expected.size()*2),"geometry vertex order or instance");
++        require(load(p+4)==0xa5a5a5a5 && load(p+20)==0xa5a5a5a5,"geometry mask or stride");
++        if(i<capacity)require(load(out1+4+4*i)==value,"geometry copy route");
++    }
++    require(load(out0+8+n*24)==0xa5a5a5a5 && load(out1+4+4*capacity)==0xa5a5a5a5,"geometry overrun");
++ };
++ run(1,0,{1,1},{0,0});
++ run(2,1,{1,2},{0,1});
++ run(4,2,{1,2,3},{0,1,2});
++ run(2,1,{1,2,1},{0,1,1,0},false);
++ run(4,2,{1,2,3,1},{0,1,2,2,1,0});
++ run(4,2,{1,-2,3,2,1},{2,1,0});
++ run(4,1,{1,2,0,3,1},{0,1,2,0});
++ run(4,2,{1,2},{});
++ // Bad shader ranges, malformed VFETCH clauses and undersized slot stride.
++ // Reuse the same addresses after restoring bytes to check cache recovery.
++ const uint32_t badPacket[]={gx2::OP_DRAW|(4u<<8),0xc0000004u,3,1,1};
++ const auto submitted=R.streamSubmissions;
++ for(unsigned fault=0;fault<6;++fault) {
++    const auto savedGS=load(gs),savedCopy=load(copy);
++    const uint32_t invalid=0xfffffff0;
++    gx2::bind_geometry_shader_regs(r,obj);
++    if(fault==0)r[mmSQ_GS_VERT_ITEMSIZE]=0;
++    if(fault==1)r[mmSQ_PGM_START_VS]=0;
++    if(fault==2)r[mmVGT_STRMOUT_VTX_STRIDE_0]=1;
++    if(fault==3)memcpy(mem::ptr(copy),&invalid,4);
++    if(fault==4)memcpy(mem::ptr(gs),&invalid,4);
++    if(fault==5)r[mmSQ_PGM_START_GS]=0x1000000;
++    gx2::execute(badPacket,std::size(badPacket));
++    require(submitted==R.streamSubmissions && r[mmVGT_STRMOUT_BUFFER_OFFSET_0]==8 &&
++            r[mmVGT_STRMOUT_BUFFER_OFFSET_1]==4,"bad GS descriptors changed stream state");
++    memcpy(mem::ptr(gs),&savedGS,4);memcpy(mem::ptr(copy),&savedCopy,4);
++ }
++ run(4,2,{1,2,3},{0,1,2});
++ fprintf(stderr,"[renderer smoke] geometry guards, cache recovery and fixed-count forwarding passed\n");
++ fprintf(stderr,"[renderer smoke] geometry ES/GS/copy, instances, points, lines, triangles, cuts and masked slots passed\n");
++}
++
+ // Real GX2 command and Latte translation, including R0 (guest vertex and
+ // instance IDs), vertex-rate R1 and instance-rate R2. Slot 0 leaves holes;
+ // slot 1 runs out of space mid-instance.
+@@ -660,10 +764,11 @@ void indexed_stream_check() {
+     memset(mem::ptr(out0),0xa5,4096);memset(mem::ptr(out1),0xa5,4096);
+     r[mmVGT_STRMOUT_BUFFER_OFFSET_0]=8;r[mmVGT_STRMOUT_BUFFER_OFFSET_1]=4;
+  };
+- const auto check=[&](const std::vector<uint32_t>& expected) {
++ const auto check=[&](const std::vector<uint32_t>& expected,unsigned width=1) {
+     size_t count=expected.size()*2;
+     require(r[mmVGT_STRMOUT_BUFFER_OFFSET_0]==8+count*24,"stream vertex cursor");
+-    require(r[mmVGT_STRMOUT_BUFFER_OFFSET_1]==4+std::min<size_t>(7,count)*4,"stream instance cursor");
++    const auto capacity=7/width*width;
++    require(r[mmVGT_STRMOUT_BUFFER_OFFSET_1]==4+std::min<size_t>(capacity,count)*4,"stream instance cursor");
+     finish_stream_output();
+     for(unsigned i=0;i<count;++i) {
+         const auto p=out0+8+i*24;
+@@ -671,10 +776,10 @@ void indexed_stream_check() {
+         require(load(p)==id && load(p+12)==instance,"guest vertex or instance ID changed");
+         require(load(p+16)==1200+id,"indexed vertex attribute fetch");
+         require(load(p+4)==0xa5a5a5a5 && load(p+20)==0xa5a5a5a5,"masked export changed padding");
+-        if(i<7)require(load(out1+4+i*4)==inst[instance],"instance input was indexed");
++        if(i<capacity)require(load(out1+4+i*4)==inst[instance],"instance input was indexed");
+     }
+     require(load(out0+4)==0xa5a5a5a5 && load(out0+8+count*24)==0xa5a5a5a5 &&
+-            load(out1+32)==0xa5a5a5a5,"stream export escaped its byte range");
++            load(out1+4+capacity*4)==0xa5a5a5a5,"stream export escaped its byte range");
+  };
+  stream_batch(true);
+  reset();
+@@ -698,18 +803,30 @@ void indexed_stream_check() {
+         const uint32_t packet[]={gx2::OP_DRAW_INDEXED|(6u<<8),0xc0000000u|prim,
+             uint32_t(input.size()),type,indices,uint32_t(base),2};
+         gx2::execute(packet,std::size(packet));
+-        check(expected);
++        check(expected,prim==1?1:prim==2||prim==3||prim==0x12?2:3);
+     };
+     run(1,{5,2,5,0,13},1,false,{6,3,6,1,14});
+     run(6,{7,4,7,13,6,3,8},-2,true,{5,2,5,4,1,6});
+     run(3,{13,13},0,true,{});
+-    run(5,{4,0,3,4},0,false,{4,0,3,4});
+-    run(0x13,{9,5,5,4},0,false,{9,5,5,4});
++    run(5,{4,0,3,4},0,false,{4,0,3,4,3,4});
++    run(0x13,{9,5,5,4},0,false,{9,5,5,9,5,4});
++    run(0x14,{1,2,3,4,5,6,7},0,false,{1,2,3,2,4,3,3,4,5,4,6,5});
++    run(0x12,{2,3,4,13,6,7},0,true,{2,3,3,4,4,2,6,7,7,6});
++    run(6,{2,3,4,5,6,13,7,8,9},0,true,{2,3,4,4,3,5,4,5,6,7,8,9});
++    run(5,{2,3,13,4,5,6,7},0,true,{4,5,6,4,6,7});
++    run(4,{2,3,13,4,5,6,7},0,true,{4,5,6});
++    run(2,{2,3,4,13,5},0,true,{2,3});
++    run(3,{2,3,4,5,13,6},0,true,{2,3,3,4,4,5});
+     run(3,{13,13,2,4,13,13,7,5,13},0,true,{2,4,7,5});
+     run(4,{1,2,3},2,false,{3,4,5});
+     if(type==1||type==9)run(1,{65538,65536,65538},-65536,false,{2,0,2});
+     else run(1,{65535,65533,65535},-65533,false,{2,0,2});
+  }
++ reset();
++ const uint32_t strip[]={gx2::OP_DRAW|(4u<<8),0xc0000006u,5,2,2};
++ gx2::execute(strip,std::size(strip));
++ check({2,3,4,4,3,5,4,5,6},3);
++ fprintf(stderr,"[renderer smoke] assembled primitives, split restarts, winding, tails and whole-primitive clipping passed\n");
+  // The second indexed draw consumes the previous draw's exported R1.x.
+  // Its data starts 16 bytes into each 24-byte output record, while the
+  // fetch program reads at offset four. Both output slots move to avoid aliasing.
+@@ -752,6 +869,8 @@ void indexed_stream_check() {
+  }
+  fprintf(stderr,"[renderer smoke] indexed producer/consumer GPU gathers=%llu, invalid range guards passed\n",
+          (unsigned long long)(R.indexedGpuGathers-oldGathers));
++ bind(0,vertices,8,16);
++ geometry_stream_check(r,indices,out0,out1);
+  stream_batch(false);
+  std::copy(saved.begin(),saved.end(),r);
+  vk::reset_shader_memoization();
+diff --git a/runtime/src/gx2/gx2_resources.cpp b/runtime/src/gx2/gx2_resources.cpp
+index 6df0ad918ff56497735e5f5b86159235044a6688..f9e882835ff4d8c025c12b83117ac19c95194cc0 100644
+--- a/runtime/src/gx2/gx2_resources.cpp
++++ b/runtime/src/gx2/gx2_resources.cpp
+@@ -321,10 +321,25 @@ HLE(gx2, GX2SetPixelShader) {
+ }
+ 
+ HLE(gx2, GX2SetGeometryShader) {
+-    // TODO: geometry shaders (Metal object/mesh shader path)
+-    static bool warned = false;
+-    if (!warned) { warned = true; LOG("[gx2] geometry shaders not implemented yet"); }
++    static thread_local uint32 tmp[gx2::kNumRegs];
++    const uint32 gs = arg(c, 0);
++    if (gs < 0x10000 || uint64_t(gs) + 0xC0 > (1ull << 32)) return;
++    gx2::bind_geometry_shader_regs(tmp, gs);
++    set_regs(mmSQ_PGM_START_GS, tmp + mmSQ_PGM_START_GS, 2);
++    set_regs(mmSQ_PGM_START_VS, tmp + mmSQ_PGM_START_VS, 2);
++    for (uint32 reg : std::initializer_list<uint32>{mmSQ_PGM_RESOURCES_GS, mmVGT_GS_OUT_PRIM_TYPE,
++             REGADDR::VGT_GS_MODE, mmPA_CL_VS_OUT_CNTL, mmSQ_PGM_RESOURCES_VS, mmSQ_GS_VERT_ITEMSIZE,
++             mmSPI_VS_OUT_CONFIG, mmVGT_STRMOUT_BUFFER_EN, mmSQ_GSVS_RING_ITEMSIZE})
++        set_reg(reg, tmp[reg]);
++    if (auto n = std::min(ld32(gs + 28), 10u))
++        set_regs(mmSPI_VS_OUT_ID_0, tmp + mmSPI_VS_OUT_ID_0, n);
++    if (ld32(gs + 0x8C))
++        for (unsigned i = 0; i < 4; ++i) {
++            const auto reg = mmVGT_STRMOUT_VTX_STRIDE_0 + 4 * i;
++            set_reg(reg, tmp[reg]);
++        }
+ }
++// ES/GS interface variables and host scratch replace the hardware rings.
+ HLE(gx2, GX2SetGeometryShaderInputRingBuffer) {}
+ HLE(gx2, GX2SetGeometryShaderOutputRingBuffer) {}
+ 
+diff --git a/runtime/src/gx2/gx2_shader_regs.cpp b/runtime/src/gx2/gx2_shader_regs.cpp
+index f322ce68a4eed918df6ade7c5cb4a47e27565128..e7b30d99f8e98031f12017996185db1f3c98649c 100644
+--- a/runtime/src/gx2/gx2_shader_regs.cpp
++++ b/runtime/src/gx2/gx2_shader_regs.cpp
+@@ -79,8 +79,31 @@ void bind_pixel_shader_regs(uint32* regs, uint32 ps) {
+ }
+ 
+ void bind_geometry_shader_regs(uint32* regs, uint32 gs) {
+-    (void)regs;
+-    (void)gs;  // TODO: geometry shaders
++    // GX2GeometryShader, as in Cemu's GX2_shader_legacy.cpp. The copy
++    // program occupies VS while the original vertex program occupies ES.
++    auto program = [&](uint32 start, uint32 offset, uint32 rb) {
++        uint32 size = ld32(gs + offset);
++        uint32 addr = ld32(gs + offset + 4);
++        if (!addr) addr = rbuffer_addr(gs + rb, &size);
++        regs[start] = addr >> 8;
++        regs[start + 1] = size >> 3;
++    };
++    program(mmSQ_PGM_START_GS, 0x4C, 0xA0);
++    program(mmSQ_PGM_START_VS, 0x54, 0xB0);
++    regs[mmSQ_PGM_RESOURCES_GS] = ld32(gs);
++    regs[mmVGT_GS_OUT_PRIM_TYPE] = ld32(gs + 4);
++    regs[Latte::REGADDR::VGT_GS_MODE] = ld32(gs + 8);
++    regs[mmPA_CL_VS_OUT_CNTL] = ld32(gs + 12);
++    regs[mmSQ_PGM_RESOURCES_VS] = ld32(gs + 16);
++    regs[mmSQ_GS_VERT_ITEMSIZE] = ld32(gs + 20);
++    regs[mmSPI_VS_OUT_CONFIG] = ld32(gs + 24);
++    for (uint32 i = 0; i < std::min(ld32(gs + 28), 10u); ++i)
++        regs[mmSPI_VS_OUT_ID_0 + i] = ld32(gs + 32 + i * 4);
++    regs[mmVGT_STRMOUT_BUFFER_EN] = ld32(gs + 72);
++    regs[mmSQ_GSVS_RING_ITEMSIZE] = ld32(gs + 0x88) & 0x7FFF;
++    if (ld32(gs + 0x8C))
++        for (uint32 i = 0; i < 4; ++i)
++            regs[mmVGT_STRMOUT_VTX_STRIDE_0 + 4 * i] = ld32(gs + 0x90 + 4 * i) >> 2;
+ }
+ 
+ }  // namespace gx2
+diff --git a/runtime/third_party/cemu/Cafe/HW/Latte/Core/LatteGSCopyShaderParser.cpp b/runtime/third_party/cemu/Cafe/HW/Latte/Core/LatteGSCopyShaderParser.cpp
+index 16ce07376313ebed12538ac00b1315e078df6511..53acddb6259801a333507f6c84ff2e57b6aa03b6 100644
+--- a/runtime/third_party/cemu/Cafe/HW/Latte/Core/LatteGSCopyShaderParser.cpp
++++ b/runtime/third_party/cemu/Cafe/HW/Latte/Core/LatteGSCopyShaderParser.cpp
+@@ -71,6 +71,8 @@ bool LatteGSCopyShaderParser_getExportTypeByOffset(LatteParsedGSCopyShader* shad
+ 
+ bool LatteGSCopyShaderParser_parseClauseVtx(LatteParsedGSCopyShader* shaderContext, uint8* programData, uint32 programSize, uint32 addr, uint32 count)
+ {
++	if (uint64(addr) * 8 + uint64(count) * 16 > programSize)
++		return false;
+ 	for(uint32 i=0; i<count; i++)
+ 	{
+ 		uint32 instructionAddr = addr*2+i*4;
+@@ -199,20 +201,15 @@ LatteParsedGSCopyShader* LatteGSCopyShaderParser_parse(uint8* programData, uint3
+ 			}
+ 			else if( cf_inst23_7 == GPU7_CF_INST_VTX )
+ 			{
+-				LatteGSCopyShaderParser_parseClauseVtx(shaderContext, programData, programSize, addr, count);
++				if (!LatteGSCopyShaderParser_parseClauseVtx(shaderContext, programData, programSize, addr, count))
++				{
++					delete shaderContext;
++					return nullptr;
++				}
+ 			}
+-			else if (cf_inst23_7 == GPU7_CF_INST_MEM_STREAM0_WRITE ||
+-				cf_inst23_7 == GPU7_CF_INST_MEM_STREAM1_WRITE )
++			else if (cf_inst23_7 >= GPU7_CF_INST_MEM_STREAM0_WRITE && cf_inst23_7 < GPU7_CF_INST_MEM_STREAM0_WRITE + 4)
+ 			{
+-				// streamout
+-				uint32 bufferIndex;
+-				if (cf_inst23_7 == GPU7_CF_INST_MEM_STREAM0_WRITE)
+-					bufferIndex = 0;
+-				else if (cf_inst23_7 == GPU7_CF_INST_MEM_STREAM1_WRITE)
+-					bufferIndex = 1;
+-				else
+-					cemu_assert_debug(false);
+-
++				uint32 bufferIndex = cf_inst23_7 - GPU7_CF_INST_MEM_STREAM0_WRITE;
+ 				uint32 exportArrayBase = (cfWord0 >> 0) & 0x1FFF;
+ 				uint32 memWriteArraySize = (cfWord1 >> 0) & 0xFFF;
+ 				uint32 memWriteCompMask = (cfWord1 >> 12) & 0xF;
+diff --git a/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.cpp b/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.cpp
+index 8b1348c99286f58c554199f8f8229ca06c1dbe65..57f4b4f05ab2cccb1f8ff47aa3b09980c26b00d8 100644
+--- a/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.cpp
++++ b/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.cpp
+@@ -163,14 +163,21 @@ bool LatteDecompiler_ParseCFInstruction(LatteDecompilerShaderContext* shaderCont
+ 			cfInstruction.exportBurstCount = (cfWord1 >> 17) & 0xF;
+ 			// set export source GPR and type
+ 			cfInstruction.exportSourceGPR = (cfWord0 >> 15) & 0x7F;
++			if (cfInstruction.exportSourceGPR + cfInstruction.exportBurstCount >= LATTE_NUM_GPR)
++			{
++				shaderObj->hasError = true;
++				return false;
++			}
+ 			return true;
+ 		}
+-		else if (cf_inst23_7 == GPU7_CF_INST_EMIT_VERTEX)
++		else if (cf_inst23_7 >= GPU7_CF_INST_EMIT_VERTEX && cf_inst23_7 <= 0x17)
+ 		{
+ 			// this CF instruction is only available when the geometry shader stage is active
+ 			LatteDecompilerCFInstruction& cfInstruction = instructionList.emplace_back();
+-			// set type and address
+-			cfInstruction.type = cf_inst23_7;
++			// R700 CF opcodes 0x15 EMIT, 0x16 EMIT_CUT and 0x17 CUT.
++			cfInstruction.type = GPU7_CF_INST_EMIT_VERTEX;
++			cfInstruction.cutAfterEmit = cf_inst23_7 != GPU7_CF_INST_EMIT_VERTEX;
++			cfInstruction.cutOnly = cf_inst23_7 == 0x17;
+ 			cfInstruction.cfAddr = cfIndex;
+ 			return true;
+ 		}
+@@ -592,6 +599,11 @@ void LatteDecompiler_ParseALUClause(LatteDecompilerShader* shaderContext, LatteD
+ 					useLiteralDataXY = true;
+ 					useLiteralDataZW = true;
+ 				}
++				if (parserIndex + (useLiteralDataZW ? 2 : 1) > cfInstruction->count)
++				{
++					shaderContext->hasError = true;
++					return;
++				}
+ 				uint32 literalWords[4] = {0};
+ 				literalWords[0] = *(uint32*)(programData+(cfInstruction->addr+parserIndex)*8+0);
+ 				literalWords[1] = *(uint32*)(programData+(cfInstruction->addr+parserIndex)*8+4);
+@@ -958,10 +970,20 @@ void LatteDecompiler_ParseClauses(LatteDecompilerShaderContext* decompilerContex
+ 	{
+ 		if (cfInstruction.type == GPU7_CF_INST_ALU || cfInstruction.type == GPU7_CF_INST_ALU_PUSH_BEFORE || cfInstruction.type == GPU7_CF_INST_ALU_POP_AFTER || cfInstruction.type == GPU7_CF_INST_ALU_POP2_AFTER || cfInstruction.type == GPU7_CF_INST_ALU_BREAK || cfInstruction.type == GPU7_CF_INST_ALU_ELSE_AFTER)
+ 		{
++			if (uint64(cfInstruction.addr) * 8 + uint64(cfInstruction.count) * 8 > programSize)
++			{
++				shader->hasError = true;
++				return;
++			}
+ 			LatteDecompiler_ParseALUClause(shader, &cfInstruction, programData, programSize);
+ 		}
+ 		else if (cfInstruction.type == GPU7_CF_INST_TEX)
+ 		{
++			if (uint64(cfInstruction.addr) * 8 + uint64(cfInstruction.count) * 16 > programSize)
++			{
++				shader->hasError = true;
++				return;
++			}
+ 			LatteDecompiler_ParseTEXClause(shader, &cfInstruction, programData, programSize);
+ 		}
+ 		else if (cfInstruction.type == GPU7_CF_INST_EXPORT || cfInstruction.type == GPU7_CF_INST_EXPORT_DONE)
+@@ -1151,6 +1173,8 @@ void LatteDecompiler_DecompileGeometryShader(uint64 shaderBaseHash, uint32* cont
+ 	else
+ 	{
+ 		shaderContext.parsedGSCopyShader = LatteGSCopyShaderParser_parse(gsCopyProgramData, gsCopyProgramSize);
++		if (!shaderContext.parsedGSCopyShader)
++			shader->hasError = true;
+ 	}
+ 	for (sint32 i = 0; i < LATTE_NUM_MAX_TEX_UNITS; i++)
+ 	{
+@@ -1159,6 +1183,7 @@ void LatteDecompiler_DecompileGeometryShader(uint64 shaderBaseHash, uint32* cont
+ 	}
+ 	// parse & compile
+ 	_LatteDecompiler_Process(&shaderContext, programData, programSize);
++	delete shaderContext.parsedGSCopyShader;
+ 	performanceMonitor.gpuTime_shaderCreate.endMeasuring();
+ }
+ 
+diff --git a/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h b/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h
+index 3f7a41e23a013c1baaff93a19c86c46efad0725f..eee61ea8cf8a1a37c9a5806da33e374ceeb84011 100644
+--- a/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h
++++ b/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h
+@@ -279,6 +279,8 @@ struct LatteDecompilerOutput_t
+ 
+ 	// streamout info
+ 	std::bitset<LATTE_NUM_STREAMOUT_BUFFER> streamoutBufferWriteMask;
++	bool geometryDirect{};
++	uint32 geometryMaxVertices{};
+ 	uint32 streamoutBufferStride[LATTE_NUM_STREAMOUT_BUFFER]{};
+ 
+ 	// uniform locations
+diff --git a/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerAnalyzer.cpp b/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerAnalyzer.cpp
+index 5838cec842b3261f0f665caa92141b14a4a2d5bd..a1d7bb72f594929fc7f299d2dae23202d88dffb3 100644
+--- a/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerAnalyzer.cpp
++++ b/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerAnalyzer.cpp
+@@ -809,7 +809,7 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
+ 		}
+ 		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX)
+ 		{
+-			shaderContext->analyzer.numEmitVertex++;
++			if (!cfInstruction.cutOnly) shaderContext->analyzer.numEmitVertex++;
+ 		}
+ 		else if (cfInstruction.type == GPU7_CF_INST_CALL)
+ 		{
+@@ -982,7 +982,10 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
+ 				if ((it.memWriteCompMask&(1 << f)) != 0)
+ 					vectorWriteSize = (f + 1) * 4;
+ 			}
+-			shaderContext->output->streamoutBufferStride[it.bufferIndex] = std::max(shaderContext->output->streamoutBufferStride[it.bufferIndex], it.exportArrayBase * 4 + vectorWriteSize);
++			const uint32 stride = shaderContext->contextRegisters[mmVGT_STRMOUT_VTX_STRIDE_0 + it.bufferIndex * 4] << 2;
++			if (shaderContext->options->useTFViaSSBO && it.exportArrayBase * 4 + vectorWriteSize > stride)
++				shader->hasError = true;
++			shaderContext->output->streamoutBufferStride[it.bufferIndex] = std::max(stride, it.exportArrayBase * 4 + vectorWriteSize);
+ 		}
+ 	}
+ 	// analyze input attributes again (if shader has relative GPR read)
+@@ -1180,7 +1183,8 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
+ 	else if (shaderContext->shaderType == LatteConst::ShaderType::Pixel)
+ 		shaderContext->output->resourceMappingVK.setIndex = 1;
+ 	else if (shaderContext->shaderType == LatteConst::ShaderType::Geometry)
+-		shaderContext->output->resourceMappingVK.setIndex = 2;
++		// Discard-only ES + GS pipelines have no pixel descriptor set.
++		shaderContext->output->resourceMappingVK.setIndex = shaderContext->options->useTFViaSSBO ? 1 : 2;
+ 	LatteDecompiler::_initTextureBindingPointsGL(shaderContext);
+ 	LatteDecompiler::_initTextureBindingPointsVK(shaderContext);
+ #ifdef ENABLE_METAL
+diff --git a/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerEmitGLSL.cpp b/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerEmitGLSL.cpp
+index 635ce3586bc689339aa39f26efd8a5a51b6eaf6e..b52abaea89bb56a84364f4163513d498f9ff46c5 100644
+--- a/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerEmitGLSL.cpp
++++ b/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerEmitGLSL.cpp
+@@ -2875,8 +2875,16 @@ void _emitGSReadInputVFetchCode(LatteDecompilerShaderContext* shaderContext, Lat
+ 		cemu_assert_unimplemented();
+ 	if (texInstruction->textureFetch.srcSel[1] >= 4)
+ 		cemu_assert_unimplemented();
+-	// todo: Index type
+-	src->add("0");
++	// GX2 supplies the first three input vertex offsets in R0.xyz.
++	const auto vertex = texInstruction->textureFetch.srcSel[0];
++	const auto primitive = shaderContext->contextRegisters[Latte::REGADDR::VGT_PRIMITIVE_TYPE];
++	if (texInstruction->srcGpr != 0 || vertex >= (primitive == 1 ? 1 : primitive == 2 ? 2 : 3) ||
++		texInstruction->textureFetch.offset / 16 >= shaderContext->shader->ringParameterCountFromPrevStage)
++	{
++		shaderContext->shader->hasError = true;
++		return;
++	}
++	src->addFmt("{}", uint32(vertex));
+ 	src->addFmt("].passV2GParameter{}.", texInstruction->textureFetch.offset/16);
+ 
+ 
+@@ -3308,54 +3316,32 @@ void _emitCFRingWriteCode(LatteDecompilerShaderContext* shaderContext, LatteDeco
+ 		for (uint32 burstIndex = 0; burstIndex < (cfInstruction->exportBurstCount + 1); burstIndex++)
+ 		{
+ 			parameterOffset = ((cfInstruction->exportArrayBase * 4 + burstIndex*0x10) % bytesPerVertex);
+-			// find matching stream write in copy shader
+-			LatteGSCopyShaderStreamWrite_t* streamWrite = nullptr;
+-			for (auto& it : shaderContext->parsedGSCopyShader->list_streamWrites)
+-			{
+-				if (it.offset == parameterOffset)
+-				{
+-					streamWrite = &it;
+-					break;
+-				}
+-			}
+-			if (streamWrite == nullptr)
+-			{
+-				cemu_assert_suspicious();
+-				return;
+-			}
+-
+-			for (sint32 i = 0; i < 4; i++)
++			// A copy shader can route one ring parameter to several slots.
++			for (const auto& write : shaderContext->parsedGSCopyShader->list_streamWrites)
+ 			{
+-				if ((cfInstruction->memWriteCompMask&(1 << i)) == 0)
+-					continue;
+-
+-				if (shaderContext->options->useTFViaSSBO)
+-				{
+-					uint32 u32Offset = streamWrite->exportArrayBase + i;
+-					src->addFmt("sb_buffer[sbBase{} + {}]", streamWrite->bufferIndex, u32Offset);
+-				}
+-				else
++				if (write.offset != parameterOffset) continue;
++				const auto mask = cfInstruction->memWriteCompMask & write.memWriteCompMask;
++				for (uint32 i = 0; i < 4; ++i)
+ 				{
+-					src->addFmt("sb{}[{}]", streamWrite->bufferIndex, streamWrite->exportArrayBase + i);
++					if (!(mask & (1u << i))) continue;
++					const auto word = write.exportArrayBase + i;
++					if (shaderContext->output->geometryDirect)
++						src->addFmt("if (gsRecord < gsEnd) {{ sb_buffer[sbBase{} + {}]", write.bufferIndex, word);
++					else if (shaderContext->options->useTFViaSSBO)
++					{
++						// Each value has a validity word so guest padding survives compaction.
++						src->addFmt("if (gsRecord < gsEnd) {{ sb_buffer[sbBase{} + {}] = 1; ",
++							write.bufferIndex, word*2+1);
++						src->addFmt("sb_buffer[sbBase{} + {}]", write.bufferIndex, word*2);
++					}
++					else
++						src->addFmt("sb{}[{}]", write.bufferIndex, word);
++					src->add(" = ");
++					_emitTypeConversionPrefix(shaderContext, shaderContext->typeTracker.defaultDataType, LATTE_DECOMPILER_DTYPE_SIGNED_INT);
++					src->addFmt("{}.{}", _getRegisterVarName(shaderContext, cfInstruction->exportSourceGPR + burstIndex), "xyzw"[i]);
++					_emitTypeConversionSuffix(shaderContext, shaderContext->typeTracker.defaultDataType, LATTE_DECOMPILER_DTYPE_SIGNED_INT);
++					src->add(shaderContext->options->useTFViaSSBO ? "; }" _CRLF : ";" _CRLF);
+ 				}
+-
+-				src->add(" = ");
+-
+-				_emitTypeConversionPrefix(shaderContext, shaderContext->typeTracker.defaultDataType, LATTE_DECOMPILER_DTYPE_SIGNED_INT);
+-
+-				src->addFmt("{}.", _getRegisterVarName(shaderContext, cfInstruction->exportSourceGPR+burstIndex));
+-				if (i == 0)
+-					src->add("x");
+-				else if (i == 1)
+-					src->add("y");
+-				else if (i == 2)
+-					src->add("z");
+-				else if (i == 3)
+-					src->add("w");
+-
+-				_emitTypeConversionSuffix(shaderContext, shaderContext->typeTracker.defaultDataType, LATTE_DECOMPILER_DTYPE_SIGNED_INT);
+-
+-				src->add(";" _CRLF);
+ 			}
+ 		}
+ 		return;
+@@ -3645,29 +3631,41 @@ void LatteDecompiler_emitClauseCode(LatteDecompilerShaderContext* shaderContext,
+ 	}
+ 	else if( cfInstruction->type == GPU7_CF_INST_MEM_RING_WRITE )
+ 	{
++		if (shaderContext->analyzer.modifiesPixelActiveState)
++			src->addFmt("if( {} ) {{" _CRLF, _getActiveMaskCVarName(shaderContext, cfInstruction->activeStackDepth + 1));
+ 		_emitCFRingWriteCode(shaderContext, cfInstruction);
++		if (shaderContext->analyzer.modifiesPixelActiveState)
++			src->add("}" _CRLF);
+ 	}
+ 	else if( cfInstruction->type == GPU7_CF_INST_EMIT_VERTEX )
+ 	{
+ 		if( shaderContext->analyzer.modifiesPixelActiveState )
+ 			src->addFmt("if( {} == true ) {{" _CRLF, _getActiveMaskCVarName(shaderContext, cfInstruction->activeStackDepth + 1));
+-		// write point size
+-		if (shaderContext->analyzer.outputPointSize && shaderContext->analyzer.writesPointSize == false)
+-			src->add("gl_PointSize = uf_pointSize;" _CRLF);
+-		// emit vertex
+-		src->add("EmitVertex();" _CRLF);
+-		// increment transform feedback pointer
+ 		if (shaderContext->analyzer.useSSBOForStreamout)
+ 		{
+-			for (sint32 i = 0; i < LATTE_NUM_STREAMOUT_BUFFER; i++)
++			if (!cfInstruction->cutOnly)
+ 			{
+-				if (!shaderContext->output->streamoutBufferWriteMask[i])
+-					continue;
+-				cemu_assert_debug((shaderContext->output->streamoutBufferStride[i] & 3) == 0);
+-				src->addFmt("sbBase{} += {};" _CRLF, i, shaderContext->output->streamoutBufferStride[i] / 4);
++				src->add(shaderContext->output->geometryDirect ?
++					"if (gsRecord < gsEnd) { ++gsRecord;" _CRLF :
++					"if (gsRecord < gsEnd) { sb_buffer[gsRecord++] = 1;" _CRLF);
++				for (sint32 i = 0; i < LATTE_NUM_STREAMOUT_BUFFER; i++)
++					if (shaderContext->output->streamoutBufferWriteMask[i])
++						src->addFmt("sbBase{} += {};" _CRLF, i, shaderContext->output->streamoutBufferStride[i] / (shaderContext->output->geometryDirect ? 4 : 2));
++				src->add("}" _CRLF);
+ 			}
++			if (cfInstruction->cutAfterEmit)
++				src->add("if (gsRecord > gsBegin) sb_buffer[gsRecord-1] = 2;" _CRLF);
++		}
++		else
++		{
++			if (!cfInstruction->cutOnly)
++			{
++				if (shaderContext->analyzer.outputPointSize && !shaderContext->analyzer.writesPointSize)
++					src->add("gl_PointSize = uf_pointSize;" _CRLF);
++				src->add("EmitVertex();" _CRLF);
++			}
++			if (cfInstruction->cutAfterEmit) src->add("EndPrimitive();" _CRLF);
+ 		}
+-
+ 		if( shaderContext->analyzer.modifiesPixelActiveState )
+ 			src->add("}" _CRLF);
+ 	}
+@@ -3938,6 +3936,17 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
+ 			continue;
+ 		src->addFmt("float cubeMapArrayIndex{} = 0.0;" _CRLF, i);
+ 	}
++	if (shaderContext->options->usesGeometryShader && shaderContext->options->useTFViaSSBO)
++	{
++		if (shader->shaderType == LatteConst::ShaderType::Vertex)
++			src->add("v2g.streamInstance = gl_InstanceID;" _CRLF);
++		else if (shader->shaderType == LatteConst::ShaderType::Geometry && shaderContext->analyzer.useSSBOForStreamout)
++		{
++			const auto limit = shaderContext->output->geometryMaxVertices;
++			src->addFmt("int gsBegin = (v2g[0].streamInstance * uf_verticesPerInstance + gl_PrimitiveIDIn) * {};" _CRLF, limit);
++			src->addFmt("int gsRecord = gsBegin, gsEnd = gsBegin + {};" _CRLF, limit);
++		}
++	}
+ 	// init base offset for streamout buffer writes
+ 	if (shaderContext->analyzer.useSSBOForStreamout && (shader->shaderType == LatteConst::ShaderType::Vertex || shader->shaderType == LatteConst::ShaderType::Geometry))
+ 	{
+@@ -3950,16 +3959,8 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
+ 
+ 			if (shader->shaderType == LatteConst::ShaderType::Vertex) // vertex shader
+ 				src->addFmt("int sbBase{} = uf_streamoutBufferBase{}/4 + (gl_VertexID + abs(uf_verticesPerInstance) * gl_InstanceID)*{};" _CRLF, i, i, shaderContext->output->streamoutBufferStride[i] / 4);
+-			else // geometry shader
+-			{
+-				uint32 gsOutPrimType = shaderContext->contextRegisters[mmVGT_GS_OUT_PRIM_TYPE];
+-				uint32 bytesPerVertex = shaderContext->contextRegisters[mmSQ_GS_VERT_ITEMSIZE] * 4;
+-				uint32 maxVerticesInGS = ((shaderContext->contextRegisters[mmSQ_GSVS_RING_ITEMSIZE] & 0x7FFF) * 4) / bytesPerVertex;
+-				
+-				cemu_assert_debug(gsOutPrimType == 0); // currently we only properly handle GS output primitive points
+-				
+-				src->addFmt("int sbBase{} = uf_streamoutBufferBase{}/4 + (gl_PrimitiveIDIn * {})*{};" _CRLF, i, i, maxVerticesInGS, shaderContext->output->streamoutBufferStride[i] / 4);
+-			}
++			else
++				src->addFmt("int sbBase{} = uf_streamoutBufferBase{}/4 + gsBegin * {};" _CRLF, i, i, shaderContext->output->streamoutBufferStride[i] / (shaderContext->output->geometryDirect ? 4 : 2));
+ 		}
+ 
+ 	}
+diff --git a/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerEmitGLSLHeader.hpp b/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerEmitGLSLHeader.hpp
+index 1ceb9fe92324518d0dd14a17f8723d455f6deb05..87be7109541824fab8aba829392ff4ac237d712a 100644
+--- a/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerEmitGLSLHeader.hpp
++++ b/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerEmitGLSLHeader.hpp
+@@ -339,6 +339,8 @@ namespace LatteDecompilerGLSL
+ 			const char* gsInputPrimitive = "";
+ 			if (drawPrimitiveMode == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::POINTS)
+ 				gsInputPrimitive = "points";
++			else if (drawPrimitiveMode == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::LINES)
++				gsInputPrimitive = "lines";
+ 			else if (drawPrimitiveMode == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::TRIANGLES)
+ 				gsInputPrimitive = "triangles";
+ 			else if (drawPrimitiveMode == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::LINE_STRIP)
+@@ -359,6 +361,22 @@ namespace LatteDecompilerGLSL
+ 			if (!decompilerContext->analyzer.hasLoops && decompilerContext->analyzer.numEmitVertex < maxVerticesInGS)
+ 				maxVerticesInGS = decompilerContext->analyzer.numEmitVertex;
+ 
++			maxVerticesInGS = std::max(1u, maxVerticesInGS);
++			// Straight-line points or exactly one complete line/triangle need
++			// neither compaction nor a CPU read of the emitted count.
++			bool direct = decompilerContext->options->useTFViaSSBO &&
++				!decompilerContext->analyzer.modifiesPixelActiveState &&
++				maxVerticesInGS == decompilerContext->analyzer.numEmitVertex &&
++				(gsOutPrimType == 0 || maxVerticesInGS == gsOutPrimType + 1);
++			for (const auto& cf : decompilerContext->cfInstructions)
++			{
++				if (cf.type != GPU7_CF_INST_TEX && cf.type != GPU7_CF_INST_ALU &&
++					cf.type != GPU7_CF_INST_MEM_RING_WRITE && cf.type != GPU7_CF_INST_EMIT_VERTEX)
++					direct = false;
++				if (cf.cutAfterEmit) direct = false;
++			}
++			decompilerContext->output->geometryDirect = direct;
++			decompilerContext->output->geometryMaxVertices = maxVerticesInGS;
+ 			src->add("layout (");
+ 			if (gsOutPrimType == 0)
+ 				src->add("points");
+@@ -465,6 +483,8 @@ namespace LatteDecompilerGLSL
+ 				else if (decompilerContext->shaderType == LatteConst::ShaderType::Geometry)
+ 					src->add("in Vertex" _CRLF);
+ 				src->add("{" _CRLF);
++				if (decompilerContext->options->useTFViaSSBO)
++					src->add(" int streamInstance;" _CRLF);
+ 				uint32 ringParameterCountVS2GS = 0;
+ 				if (decompilerContext->shaderType == LatteConst::ShaderType::Vertex)
+ 				{
+diff --git a/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerInternal.h b/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerInternal.h
+index 0c1234e9e209f43acff5814a7abb8f2df967ba9f..99015bfcadcedd5b06a7125693c8a23061ccf855 100644
+--- a/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerInternal.h
++++ b/runtime/third_party/cemu/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerInternal.h
+@@ -73,6 +73,8 @@ struct LatteDecompilerTEXInstruction
+ struct LatteDecompilerCFInstruction
+ {
+ 	uint32 type{};
++	bool cutAfterEmit{};
++	bool cutOnly{};
+ 	uint32 cfAddr{};
+ 	// for clauses with instructions
+ 	uint32 addr{};

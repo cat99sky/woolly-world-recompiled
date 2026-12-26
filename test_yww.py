@@ -60,6 +60,40 @@ class DriverTests(unittest.TestCase):
             yww.fetch_runtime()
             self.assertEqual(tracked.read_text(), "after")
 
+    def test_patch_replay_checks_content_and_leaves_build_alone(self):
+        remote = self.root / "remote"
+        patches = self.root / "patches"
+        patches.mkdir()
+        self.runtime.mkdir(parents=True)
+        local = self.runtime / "file"
+        local.write_text("local edit")
+        subprocess.run(["git", "init", "-q", str(remote)], check=True)
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(remote), "-c", "user.name=test",
+                                            "-c", "user.email=test@example.invalid", *args])
+
+        versions = []
+        for i, value in enumerate(("base", "first", "second")):
+            (remote / "file").write_bytes(value.encode() + b"\n")
+            git("add", "file")
+            git("commit", "-qm", value)
+            versions.append(git("rev-parse", "HEAD").decode().strip())
+            if i:
+                (patches / f"{i}.patch").write_bytes(git("diff", "HEAD^", "HEAD"))
+
+        with patch.multiple(yww, REMOTE=remote.as_uri(), PATCH_DIR=patches,
+                            PATCH_BASE=versions[0], REVISION=versions[-1]):
+            yww.check_patches()
+            # A truncated series still applies cleanly but produces a different tree.
+            (patches / "2.patch").unlink()
+            with self.assertRaisesRegex(ValueError, "tree mismatch"):
+                yww.check_patches()
+            (patches / "1.patch").unlink()
+            with self.assertRaisesRegex(ValueError, "No runtime patches"):
+                yww.check_patches()
+        self.assertEqual(local.read_text(), "local edit")
+
     def test_rebuild_and_profile(self):
         game = self.root / "game"
         save = self.root / "data/save"

@@ -1,0 +1,2 @@
+# Unified diff context contains significant leading and trailing whitespace.
+runtime-patches/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab

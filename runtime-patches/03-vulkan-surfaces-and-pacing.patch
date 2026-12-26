@@ -1,0 +1,2066 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 19fedecd1a8e2ea4162edb2c5abdc48efee495ce..cc5c1fb9123ddfa5d58aaf5544dd313102a87e7f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -427,6 +427,15 @@ add_test(NAME input_mapping COMMAND input_map_test)
+ add_test(NAME game_languages COMMAND game_languages_test)
+ add_test(NAME quit_prompt COMMAND quit_prompt_test)
+ add_test(NAME write_watch COMMAND write_watch_test)
++if(WWHD_HAS_VULKAN)
++  foreach(check interval_index program_hash_cache sampler_filtering validation_diagnostics texture_budget attachment_view_usage)
++    add_executable(${check}_test runtime/tools/${check}_test.cpp)
++    target_include_directories(${check}_test PRIVATE runtime/src ${Vulkan_INCLUDE_DIRS})
++    target_compile_options(${check}_test PRIVATE -UNDEBUG)
++    target_link_libraries(${check}_test PRIVATE Threads::Threads)
++    add_test(NAME ${check} COMMAND ${check}_test)
++  endforeach()
++endif()
+ add_test(NAME buffer_cache COMMAND buffer_cache_test)
+ add_test(NAME snapshot_caches COMMAND snapshot_cache_test)
+ add_test(NAME rumble COMMAND rumble_test)
+diff --git a/CREDITS.md b/CREDITS.md
+index e912ee83fb6dc3d77a5017133f2b442f02918c2a..21ba3c0b711bd443ade8ddb3ae25e1b59af4bfa0 100644
+--- a/CREDITS.md
++++ b/CREDITS.md
+@@ -4,6 +4,11 @@
+ - **[Cemu](https://github.com/cemu-project/Cemu)**, whose documentation of the Wii U GPU and GX2 the original project follows.
+ - **[zeldaret/tp](https://github.com/zeldaret/tp)**, the Twilight Princess decompilation: names and structures used throughout.
+ 
++## YWW Vulkan updates
++
++- [ZeldaWWHDRecomp v0.6.2](https://github.com/ZeldaWWHDRecomp/ZeldaWWHDRecomp/tree/0ba6a4bc62fd3ea931bd253b61f4296dc55ee391/runtime/src/gfx/vulkan) contributors, MPL-2.0. Imported interval_index.h, program_hash_cache.h, sampler_filtering.h, attachment_view_usage.h, validation_diagnostics.h and texture_budget.h with their tests (budget cases extracted from artistic_mips_test.cpp). Adapted the footprint checks and shader program write tracking to this renderer.
++- [Cemu Latte](https://github.com/cemu-project/Cemu/tree/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte) provided the behavioral reference for mip and layer ranges, image reuse and sampler LOD.
++
+ ## How this was made
+ 
+ Asad's additions on top of the original project were developed with AI assistance (Claude, by Anthropic). All bugs in those additions are ours, not the original authors'.
+diff --git a/docs/yww-vulkan-regression.md b/docs/yww-vulkan-regression.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..302b959783922904c6806baa7b686480321c0ad6
+--- /dev/null
++++ b/docs/yww-vulkan-regression.md
+@@ -0,0 +1,33 @@
++# YWW Vulkan regression checks
++
++The Linux 60 Hz profile uses the shared Vulkan renderer. A change to this renderer needs a rebuild. These checks use the placeholder guest and synthetic textures. Earlier game reports apply to their original binaries.
++
++## Reproduce
++
++Use the Vulkan build directory containing wwhd. Run the general input tests with standard hotkeys enabled. A release build must also build the test targets before CTest runs.
++
++```sh
++set -eu
++cmake --build .
++env -u WWHD_GAME_UI_ONLY -u WWHD_INTERP -u WWHD_INTERP_FPS ctest --output-on-failure
++export WWHD_GAME_UI_ONLY=1 WWHD_INTERP=0 WWHD_INTERP_FPS=60
++export WWHD_VK_VALIDATION=1
++export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
++./wwhd --renderer-smoke
++WWHD_VK_INVALIDATE_VERIFY=1 WWHD_VK_PROGRAM_HASH_VERIFY=1 WWHD_VK_SAMPLER_MEMO=1   WWHD_VK_TEXTURE_BUDGET=1 WWHD_VK_ATTACHMENT_VIEW_USAGE=1 ./wwhd --renderer-smoke
++WWHD_VK_INVALIDATE_INDEX=0 WWHD_VK_PROGRAM_HASH_WATCH=0 WWHD_VK_TEXTURE_STAGING=buffer   WWHD_VK_ATTACHMENT_VIEW_USAGE=0 ./wwhd --renderer-smoke
++WWHD_SMOKE_SWAPS=1 timeout 30 ./wwhd --renderer-smoke
++```
++
++Install Khronos validation layers for these commands. The isolated swap check needs a render thread, capped timing and a fresh process. It holds the consumer for 70 ms, checks the two-slot limit and waits for all 64 swaps to run. The counter tracks renderer progress. It cannot measure display latency.
++
++## Changes and controls
++
++- Guest views carry inclusive mip and array ranges. Four GPU samples must read red values 10, 50, 110 and 150. Checks also cover relocated mip storage, 2D to 1D reuse, sampler LOD, attachment usage and fallback sampling.
++- A texture-only invalidation preserves a GPU producer. CPU plus texture invalidation (0x42) can replace a single-level render target. Partial merges currently cover matching raw 2D colour layouts, including linear/sRGB aliases and sub-texel writes. Partial depth, converted and volume updates keep the GPU copy. The smoke test checks neighbours, whole-image replacement and a 3x target.
++- The interval index batches new images, checks their exact guest ranges and resets on snapshot restore. WWHD_VK_INVALIDATE_INDEX=0 selects the full walk. WWHD_VK_PROGRAM_HASH_WATCH=0 hashes programs on the first lookup each frame. Verification switches add expensive reference checks.
++- Texture copies use up to 16 MiB of the active submission's upload arena by default. WWHD_VK_TEXTURE_STAGING_MB changes this threshold. Larger transfers use dedicated buffers. WWHD_VK_TEXTURE_STAGING=buffer forces that path.
++- WWHD_VK_TEXTURE_BUDGET=1 enables an optional sweep every 30 frames using one quarter of the largest local heap, or WWHD_VK_TEXTURE_BUDGET_MB if set. This is a soft target for reconstructible guest textures only. Recently used images are pinned for three frames. GPU-owned images are excluded. Allocation retirement follows submission fences.
++- WWHD_VK_STATS=1 reports stream-out synchronous flush time in addition to shader and pipeline timings. Stream-out still synchronizes before CPU access. Scratch initialization skips redundant clears of copied regions.
++
++For hardware acceptance compare cold and warm map, 1-1 knitting and 1-4 door sequences at 1x, 2x and 3x. Record the runtime revision, device and driver, P95/P99 frame times, frames over 33.3 ms, memory peaks and actual presentations. Repeat separately for the optional co-op build.
+diff --git a/runtime/src/gfx/vulkan/attachment_view_usage.h b/runtime/src/gfx/vulkan/attachment_view_usage.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa6e961b7dd996f95e1cccaf4f5b732212d306fa
+--- /dev/null
++++ b/runtime/src/gfx/vulkan/attachment_view_usage.h
+@@ -0,0 +1,30 @@
++#pragma once
++// Issue #144: Intel's Windows driver (UHD 620/630 class, 101.2079 and 101.2115) builds the depth/stencil
++// state of an image view in vkCreateImageView, and only when it sees DEPTH_STENCIL_ATTACHMENT in the
++// usage it derives for that view. vkCmdBeginRendering later reads that state without a check: a depth
++// attachment view without it is a read of NULL+0x68 inside igvk64.dll (the shadow-map pass at the
++// title screen). Attachment views can name their usage explicitly (VkImageViewUsageCreateInfo, core
++// in Vulkan 1.1), which leaves the driver nothing to derive.
++#include <vulkan/vulkan.h>
++#include <cstdint>
++#include <cstring>
++
++namespace gfxvk {
++constexpr uint32_t kVendorIntel = 0x8086;
++
++// WWHD_VK_ATTACHMENT_VIEW_USAGE: "1" always, "0" never; unset (or anything else): Intel GPUs only
++inline bool attachment_view_usage_wanted(uint32_t vendorID, const char* env) {
++    if (env && !std::strcmp(env, "1")) return true;
++    if (env && !std::strcmp(env, "0")) return false;
++    return vendorID == kVendorIntel;
++}
++
++// the usage an attachment view of an image with imageUsage names: the one attachment bit it is used
++// for, and only when the image has it (a view's usage must be a subset of the image's); 0 = no
++// VkImageViewUsageCreateInfo
++inline VkImageUsageFlags attachment_view_usage(VkImageUsageFlags imageUsage, bool depth) {
++    const VkImageUsageFlags want =
++        depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++    return imageUsage & want;
++}
++}  // namespace gfxvk
+diff --git a/runtime/src/gfx/vulkan/backend.cpp b/runtime/src/gfx/vulkan/backend.cpp
+index f7b51d17b94d62760cfafb2acda9698c516c351c..50fb04c575a4db61a767e4d6fce304416facf6ff 100644
+--- a/runtime/src/gfx/vulkan/backend.cpp
++++ b/runtime/src/gfx/vulkan/backend.cpp
+@@ -4,6 +4,7 @@
+ #if defined(__APPLE__) && !defined(WWHD_SDL_HOST)
+ #define VK_USE_PLATFORM_METAL_EXT  // VK_EXT_metal_surface: AppKit views' CAMetalLayers
+ #endif
++#include "validation_diagnostics.h"
+ #include "backend.h"
+ #include "buffer_cache.h"
+ #include "render_prof.h"
+@@ -1432,6 +1433,7 @@ void swap() {
+   set_present_plan(nullptr);
+   std::atomic_ref<uint64_t>(R.frame).fetch_add(1);
+   R.completed = R.frame;
++  texture_budget_step();
+   buffer_cache_end_frame();
+   report_gpu_timestamps();
+   perf_hint::frame_done();
+@@ -1506,6 +1508,9 @@ void swap() {
+           (unsigned long long)ss.diskHits,(unsigned long long)ss.spirvReuseHits,(unsigned long long)ss.spirvCompiles,ss.spirvCompileNs/1e6,
+           ss.decompileNs/1e6,(unsigned long long)ss.diskLoads,ss.diskLoadNs/1e6,
+           (unsigned long long)ss.diskSaves,ss.diskSaveNs/1e6,ss.diskSavedBytes/double(1<<20),ss.diskSnapshotNs/1e6);
++      if (R.streamWaits)
++        LOG("[vulkan stream-out] %llu submissions, %.2f MiB, %.2f ms total synchronous flush",
++            (unsigned long long)R.streamWaits, R.streamBytes/1048576.0, R.streamWaitNs/1e6);
+       LOG("[vulkan pipelines] creates %llu total %.1f ms",
+           (unsigned long long)R.pipelineCreates,R.pipelineCreateNs/1e6);
+       {
+@@ -1645,12 +1650,18 @@ void swap() {
+ void set_tv_format(uint32_t format, bool tv) {
+   (tv ? R.tv : R.drc).srgb = (format & 0x400) != 0;
+ }
++static std::atomic<uint32_t> validationErrors{};
++uint32_t validation_error_count() { return validationErrors.load(); }
+ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_message(
+     VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
+     const VkDebugUtilsMessengerCallbackDataEXT *data, void *) {
+-  fprintf(stderr, "[vulkan validation %s] %s\n",
+-          severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "error" : "warning",
+-          data->pMessage);
++  const bool error = (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0;
++  if (error) ++validationErrors;
++  static ValidationDiagnostics diagnostics;
++  diagnostics.record(data->pMessage, [error](std::string_view line) {
++    fprintf(stderr, "[vulkan validation %s] %.*s\n", error ? "error" : "warning",
++            int(line.size()), line.data());
++  });
+   return VK_FALSE;
+ }
+ // Test aids for the paths of older drivers (docs/vulkan.md): WWHD_VK_FORCE_API=1.2 treats every GPU as
+@@ -1848,8 +1859,8 @@ static void init_device(std::vector<const char *> extensions,
+     auto create = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(
+         R.instance, "vkCreateDebugUtilsMessengerEXT");
+     VkDebugUtilsMessengerEXT messenger;
+-    if (create)
+-      vk_check(create(R.instance, &debug, nullptr, &messenger),
++    if (!create) throw std::runtime_error("validation requested but debug messenger unavailable");
++    vk_check(create(R.instance, &debug, nullptr, &messenger),
+                "create validation messenger");
+   }
+   create_surfaces();
+diff --git a/runtime/src/gfx/vulkan/backend.h b/runtime/src/gfx/vulkan/backend.h
+index 3b747ded1fa087576f3bb678dc63f858f92765b4..1bfcb86e14631a92b5bfe006b65226524d9c4092 100644
+--- a/runtime/src/gfx/vulkan/backend.h
++++ b/runtime/src/gfx/vulkan/backend.h
+@@ -23,7 +23,12 @@ struct Surface {
+  VkImageType imageType=VK_IMAGE_TYPE_2D; VkImageViewType viewType=VK_IMAGE_VIEW_TYPE_2D;
+  VkExtent3D extent{}; VkImageLayout layout=VK_IMAGE_LAYOUT_UNDEFINED; VkImageAspectFlags aspect=VK_IMAGE_ASPECT_COLOR_BIT; VkImageUsageFlags usage=0; VkImageCreateFlags createFlags=0;
+  uint32_t arrayLayers=1; std::vector<VkImageView> layerViews;
+- std::unordered_map<uint32_t,VkImageView> sampledViews;
++ // Low 17 bits hold format/view type and selectors. Higher bits identify the
++ // visible mip/layer interval. Bit 63 is reserved for depth-copy views.
++ std::unordered_map<uint64_t,VkImageView> sampledViews;
++ bool linearFilter=false;
++ uint64_t imageBytes=0, lastUsed=0;
++ bool evicted=false;
+  uint32_t addr=0,mipAddr=0,width=0,height=0,slices=1,pitch=0,mips=1,format=0,dim=1,tileMode=0,swizzle=0;
+  bool isDepth=false,gpuWritten=false,dirty=true;
+  uint64_t writeSeq=0,contentHash=0,lastCheckedFrame=~0ull,sparseHash=0;
+@@ -96,6 +101,7 @@ struct Renderer {
+   uint64_t pipelineLookups=0,pipelineLastHits=0,pipelineLookasideHits=0,pipelineMapLookups=0;
+   std::array<uint64_t,2> descriptorStageMatches{};
+  } cpuPreparation;
++ uint64_t streamWaits=0,streamBytes=0,streamWaitNs=0;
+  uint64_t pipelineCreates=0,pipelineCreateNs=0;
+  std::array<Surface*,8> passColors{};
+  std::array<uint32_t,8> passSlices{};
+@@ -184,6 +190,11 @@ void request_tv_dump(const std::string&, int);
+ void create_surface_image(Surface*,bool forRendering,VkExtent3D explicitExtent = {});
+ void destroy_surface_image(Surface*);
+ VkImageView layer_view(Surface*,uint32_t slice);
++void texture_budget_step();
++uint64_t trim_texture_cache(uint64_t budget, uint64_t idle, uint64_t pin);
++uint32_t validation_error_count();
++void stream_seed_smoke_test();
++void sampler_smoke_test();
+ VkImageView sampled_texture_view(Surface*,const uint32_t* texWords);
+ Surface* find_or_create_surface(const SurfaceDesc&,bool forRendering);
+ bool requested_dump_frame(uint64_t frame);
+diff --git a/runtime/src/gfx/vulkan/draw.cpp b/runtime/src/gfx/vulkan/draw.cpp
+index 0a4d7b75d97c3967efcbd50b90c506d728fefb4d..337af68226e23037b4cca4a57ca1dc7f9369a7bc 100644
+--- a/runtime/src/gfx/vulkan/draw.cpp
++++ b/runtime/src/gfx/vulkan/draw.cpp
+@@ -3,6 +3,7 @@
+ #include "Cafe/HW/Latte/Core/LatteCachedFBO.h"
+ #include "Cafe/HW/Latte/ISA/LatteReg.h"
+ #include "Cafe/HW/Latte/ISA/RegDefines.h"
++#include "sampler_filtering.h"
+ #include "backend.h"
+ #include "buffer_cache.h"
+ #include "render_prof.h"
+@@ -1018,24 +1019,25 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
+ struct SamplerMemo {
+   VkDevice device = VK_NULL_HANDLE;
+   std::array<uint32_t, 3> words{};
+-  bool compare = false, integer = false, forceAniso = false;
++  bool compare = false, integer = false, forceAniso = false, nearest = false;
+   VkSampler value = VK_NULL_HANDLE;
+   bool matches(VkDevice nextDevice, const uint32_t* nextWords,
+-               bool nextCompare, bool nextInteger, bool nextForceAniso) const {
++               bool nextCompare, bool nextInteger, bool nextForceAniso, bool nextNearest) const {
+     return value && device == nextDevice && compare == nextCompare &&
+-        integer == nextInteger && forceAniso == nextForceAniso &&
++        integer == nextInteger && forceAniso == nextForceAniso && nearest == nextNearest &&
+         words[0] == nextWords[0] && words[1] == nextWords[1] && words[2] == nextWords[2];
+   }
+   void remember(VkDevice nextDevice, const uint32_t* nextWords,
+-                bool nextCompare, bool nextInteger, bool nextForceAniso, VkSampler nextValue) {
++                bool nextCompare, bool nextInteger, bool nextForceAniso, bool nextNearest, VkSampler nextValue) {
+     device = nextDevice;
+     std::memcpy(words.data(), nextWords, sizeof(words));
+-    compare = nextCompare; integer = nextInteger; forceAniso = nextForceAniso;
++    compare = nextCompare; integer = nextInteger; forceAniso = nextForceAniso; nearest = nextNearest;
+     value = nextValue;
+   }
+ };
+ SamplerMemo samplerMemo;
+-VkSampler sampler(const uint32_t *words, bool compare, bool integer, bool allowAniso) {
++VkSampler sampler(const uint32_t *words, bool compare, bool integer, bool allowAniso, bool linearSupported) {
++  const bool nearestOnly = sampler_nearest_only(integer, compare, linearSupported);
+   static const bool memo = [] {
+     const char* e = std::getenv("WWHD_VK_SAMPLER_MEMO");
+     return e && !std::strcmp(e, "1");
+@@ -1043,19 +1045,20 @@ VkSampler sampler(const uint32_t *words, bool compare, bool integer, bool allowA
+   const bool forceAniso = allowAniso && aniso_enabled();
+   const bool stats = preparation_stats_enabled();
+   if (stats) ++R.cpuPreparation.samplerRequests;
+-  if (memo && samplerMemo.matches(R.device, words, compare, integer, forceAniso)) {
++  if (memo && samplerMemo.matches(R.device, words, compare, integer, forceAniso, nearestOnly)) {
+     if (stats) ++R.cpuPreparation.samplerMemoHits;
+     return samplerMemo.value;
+   }
+   if (stats) ++R.cpuPreparation.samplerMapLookups;
+   auto remember = [&](VkSampler value) {
+-    if (memo) samplerMemo.remember(R.device, words, compare, integer, forceAniso, value);
++    if (memo) samplerMemo.remember(R.device, words, compare, integer, forceAniso, nearestOnly, value);
+     return value;
+   };
+   std::string key(reinterpret_cast<const char *>(words), 12);
+   key.push_back(compare);
+   key.push_back(integer);
+   key.push_back(forceAniso);
++  key.push_back(nearestOnly);
+   static std::unordered_map<std::string, VkSampler> cache;
+   if (auto it = cache.find(key); it != cache.end())
+     return remember(it->second);
+@@ -1110,9 +1113,14 @@ VkSampler sampler(const uint32_t *words, bool compare, bool integer, bool allowA
+     }
+     ci.mipLodBias = 0;
+   }
+-  ci.minLod = w1.get_MIN_LOD() / 64.f;
+-  ci.maxLod =
+-      static_cast<uint32_t>(w.get_MIP_FILTER()) ? w1.get_MAX_LOD() / 64.f : 0;
++  // Cemu VulkanRendererCore: allow minification without choosing a smaller mip.
++  if (!uint32_t(w.get_MIP_FILTER())) {
++    ci.minLod = 0.0f;
++    ci.maxLod = 0.25f;
++  } else {
++    ci.minLod = w1.get_MIN_LOD() / 64.f;
++    ci.maxLod = std::max(ci.minLod, w1.get_MAX_LOD() / 64.f);
++  }
+   ci.compareEnable = compare;
+   ci.compareOp = VkCompareOp(w.get_DEPTH_COMPARE_FUNCTION());
+   uint32_t anisotropy = w.get_MAX_ANISO_RATIO()
+@@ -1134,6 +1142,7 @@ VkSampler sampler(const uint32_t *words, bool compare, bool integer, bool allowA
+     ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+     ci.borderColor = VkBorderColor(uint32_t(ci.borderColor) + 1);
+   }
++  restrict_sampler_filtering(ci, nearestOnly);
+   VkSampler s;
+   vk_check(vkCreateSampler(R.device, &ci, nullptr, &s), "sampler");
+   cache.emplace(std::move(key), s);
+@@ -1560,6 +1569,22 @@ struct StreamOutCapture {
+   // Storage is borrowed from the renderer until synchronous writeback.
+ };
+ 
++// Slots are laid out in ascending order. Keep the unwritten guest channels,
++// clearing only clipped holes and padding instead of zeroing all output twice.
++void seed_stream_output(const StreamOutCapture& capture) {
++  auto* output = static_cast<uint8_t*>(capture.storage.mapped);
++  size_t cursor = 0;
++  for (const auto& span : capture.slots) {
++    if (!span.bytes) continue;
++    if (cursor < span.storageOffset)
++      memset(output + cursor, 0, span.storageOffset - cursor);
++    memcpy(output + span.storageOffset, mem::ptr(span.guest), span.bytes);
++    cursor = size_t(span.storageOffset) + span.bytes;
++  }
++  if (cursor < capture.storage.size)
++    memset(output + cursor, 0, capture.storage.size - cursor);
++}
++
+ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
+                           VkDescriptorSetLayout layout, bool dynamicUniforms, float sx, float sy,
+                           const std::array<Surface *, 8> &colors,
+@@ -1727,7 +1752,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
+       VkImageView view = VK_NULL_HANDLE;
+       if (!supported)
+         view = zero_texture(uint32_t(sh->dec->textureUnitDim[unit]), integer, compare).view;
+-      info = {sampler(samplerWords, compare, integer, false), view,
++      info = {sampler(samplerWords, compare, integer, false, true), view,
+               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+       continue;
+     }
+@@ -1751,7 +1776,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
+                        VK_ACCESS_SHADER_READ_BIT);
+     info = {sampler(samplerWords, sh->dec->textureUsesDepthCompare[unit],
+                    s->fmt.kind != FormatInfo::FLOAT,
+-                   !s->gpuWritten && s->mips > 1),
++                   !s->gpuWritten && s->mips > 1, s->linearFilter),
+                              sampledView,
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+     if (drawId) {
+@@ -1905,9 +1930,7 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
+   end_encoder();
+   capture.storage = stream_scratch(storageSize);
+   auto* output = static_cast<uint8_t*>(capture.storage.mapped);
+-  memset(output, 0, capture.storage.size);
+-  for (const auto& span : capture.slots)
+-    if (span.bytes) memcpy(output + span.storageOffset, mem::ptr(span.guest), span.bytes);
++  seed_stream_output(capture);
+ 
+   auto stage = bind_stage(r, vs, p.sets[0], p.dynamicUniforms, 1, 1, colors, nullptr, nullptr, drawId, &capture);
+   if (!stage.set) return "unbound-sampled-image";
+@@ -1941,7 +1964,17 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
+   readback.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                        1, &readback, 0, nullptr, 0, nullptr);
++  // The guest may read these exports immediately. Keep the host barrier
++  // until guest readers can participate in a deferred readback protocol.
++  static const bool traceWait = getenv("WWHD_VK_STATS") != nullptr;
++  const auto started = traceWait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+   flush();
++  if (traceWait) {
++    ++R.streamWaits;
++    R.streamBytes += storageSize;
++    R.streamWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::steady_clock::now() - started).count();
++  }
+ 
+   static unsigned reports = 0;
+   for (uint32_t slot = 0; slot < capture.slots.size(); ++slot) {
+@@ -2023,6 +2056,31 @@ void trace_stream_out_vertex(uint64_t frame, uint64_t sequence, uint64_t drawId,
+ } // namespace
+ // The renderer serializes draws and flushes before reading guest exports.
+ // Reuse only that completed storage, and expose only the active descriptor range.
++void stream_seed_smoke_test() {
++  const auto guest = mem::host_alloc(64, 256);
++  memset(mem::ptr(guest), 0x5a, 64);
++  StreamOutCapture capture;
++  capture.storage = stream_scratch(64);
++  memset(capture.storage.mapped, 0xff, 64);
++  capture.slots[0] = {guest, 12, 0, 0};
++  capture.slots[2] = {guest + 12, 16, 24, 0};
++  seed_stream_output(capture);
++  for (unsigned i = 0; i < 64; ++i) {
++    const auto expected = i < 12 || (i >= 24 && i < 40) ? 0x5a : 0;
++    if (static_cast<uint8_t*>(capture.storage.mapped)[i] != expected)
++      throw std::runtime_error("stream-out slot padding or guest bytes changed");
++  }
++}
++
++void sampler_smoke_test() {
++  uint32_t words[3] = {0, 64u | (128u << 10), 0};
++  sampler(words, false, false, false, true);
++  words[0] = (2u << 17) | (1u << 9);
++  words[1] = 128u | (64u << 10);
++  sampler(words, false, false, false, true);
++  sampler(words, false, false, false, false);
++}
++
+ Buffer stream_scratch(VkDeviceSize bytes) {
+   auto& scratch = R.streamScratch;
+   if (scratch.size < bytes) {
+diff --git a/runtime/src/gfx/vulkan/interval_index.h b/runtime/src/gfx/vulkan/interval_index.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..64bd4f1d2077f94752e768a2001358ea2ecb8780
+--- /dev/null
++++ b/runtime/src/gfx/vulkan/interval_index.h
+@@ -0,0 +1,51 @@
++// A static set of half-open intervals [lo, hi) with payloads, built once and queried for the ones that
++// overlap a range. Used by the Vulkan texture invalidation (surfaces.cpp invalidate_surface_cache): a
++// GX2Invalidate of a texture range used to walk every cached surface (a few hundred to a few thousand,
++// about 190 invalidations a frame); with each surface's guest footprint in this index it visits only
++// the surfaces whose footprint overlaps the range, and runs the unchanged exact check on those.
++//
++// Entries are sorted by lo; maxHi[i] is the largest hi among entries 0..i, so a query walks down from
++// the last entry starting before the range's end and stops once no earlier entry can reach the range's
++// start. Empty intervals (hi <= lo) never overlap anything. Payload order in a query is descending lo.
++#pragma once
++#include <cstddef>
++#include <utility>
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++
++namespace gfxvk {
++
++template<class Payload>
++class IntervalIndex {
++public:
++  struct Entry { uint64_t lo = 0, hi = 0; Payload payload{}; };
++
++  void build(std::vector<Entry> entries) {
++    entries_ = std::move(entries);
++    std::sort(entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) { return a.lo < b.lo; });
++    maxHi_.resize(entries_.size());
++    uint64_t m = 0;
++    for (size_t i = 0; i < entries_.size(); ++i) maxHi_[i] = m = std::max(m, entries_[i].hi);
++  }
++  // calls fn(payload) for every entry overlapping [lo, hi) (hi > lo)
++  template<class Fn>
++  void query(uint64_t lo, uint64_t hi, Fn&& fn) const {
++    if (hi <= lo) return;
++    size_t i = size_t(std::lower_bound(entries_.begin(), entries_.end(), hi,
++                                       [](const Entry& e, uint64_t v) { return e.lo < v; }) - entries_.begin());
++    while (i > 0) {
++      --i;
++      if (maxHi_[i] <= lo) break;
++      if (entries_[i].hi > lo && entries_[i].hi > entries_[i].lo) fn(entries_[i].payload);
++    }
++  }
++  size_t size() const { return entries_.size(); }
++  void clear() { entries_.clear(); maxHi_.clear(); }
++
++private:
++  std::vector<Entry> entries_;
++  std::vector<uint64_t> maxHi_;
++};
++
++}  // namespace gfxvk
+diff --git a/runtime/src/gfx/vulkan/program_hash_cache.h b/runtime/src/gfx/vulkan/program_hash_cache.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8127bedc8e645a984592a667a6ee6ec08833f7a
+--- /dev/null
++++ b/runtime/src/gfx/vulkan/program_hash_cache.h
+@@ -0,0 +1,109 @@
++// Shader program hashes without re-reading unchanged programs (shaders.cpp program_hash).
++//
++// A shader key starts with a hash of the guest program's bytes (vertex, pixel and fetch shaders).
++// The old contract re-hashed every program once per render frame: a few hundred programs of up to
++// several KiB, a serial multiply chain over every byte, about a tenth of the draw preparation time
++// on an M3 Max. Programs almost never change, so the cache now watches the program's guest pages
++// (write_watch.h, the mechanism the texture checks and the Vulkan buffer cache use): a program is
++// hashed again only when a CPU write may have reached its range since it was last hashed. Within a
++// frame the previous contract stays: the first lookup of a frame decides, later lookups of the same
++// frame return that result.
++//
++// The hash value is the same function of the same bytes as before, so shader keys, pipeline keys
++// and the disk caches are unchanged. A range that keeps being written (a program next to data the
++// game rewrites every frame) stops being watched for a while and is hashed every frame as before,
++// so it costs no repeated write faults.
++//
++// Watch: arm(addr, size) -> stamp (protects, then the caller hashes), written_since(addr, size,
++// stamp), write_seq(), active(). Tests substitute a fake (runtime/tools/program_hash_cache_test.cpp).
++#pragma once
++#include <array>
++#include <cstdint>
++#include <unordered_map>
++
++namespace gfxvk::vk {
++
++template<class Watch>
++class ProgramHashCache {
++public:
++  static constexpr uint64_t kNoFrame = ~uint64_t{0};
++  // a program seen written again within kChurnFrames of its last hash, kChurnLimit times in a row,
++  // is hashed every frame without watching for kDynamicFrames
++  static constexpr uint64_t kChurnFrames = 8, kDynamicFrames = 600;
++  static constexpr uint32_t kChurnLimit = 4;
++  // smaller ranges (fetch shaders are 32-80 bytes, often next to data the game rewrites) are hashed
++  // every frame as before: hashing them is cheaper than a write fault or a page scan
++  static constexpr uint32_t kMinWatchBytes = 256;
++  struct Stats { uint64_t lookups = 0, hashes = 0, watchedHits = 0, frameHits = 0, dynamicHashes = 0, becameDynamic = 0,
++                 verified = 0, mismatches = 0,
++                 hashedBytes = 0, skippedBytes = 0; } stats;
++  bool watchEnabled = true;
++  // verify mode (diagnostics): every unchanged-by-watch result is also hashed fresh and compared;
++  // a difference is counted and the fresh hash is used
++  bool verify = false;
++
++  // hash(bytes...) is called with no arguments when the bytes must be (re)hashed
++  template<class Hash>
++  uint64_t get(uint32_t address, uint32_t size, uint64_t frame, Hash&& hash) {
++    ++stats.lookups;
++    // most lookups repeat a recent program: a direct-mapped front table skips the map's hashing
++    // and probing (map entries keep their addresses until clear())
++    const uint64_t key = (uint64_t(address) << 32) | size;
++    auto& slot = recent_[(address >> 6 ^ address >> 16 ^ size) & (recent_.size() - 1)];
++    if (!slot.entry || slot.key != key) slot = {key, &entries_[key]};
++    auto& e = *slot.entry;
++    if (frame != kNoFrame && e.frame == frame) { ++stats.frameHits; return e.hash; }
++    const bool watch = watchEnabled && frame != kNoFrame && size >= kMinWatchBytes && Watch::active();
++    if (watch && e.watched) {
++      const uint64_t seq = Watch::write_seq();
++      if (seq == e.checkedSeq || !Watch::written_since(address, size, e.stamp)) {
++        e.checkedSeq = seq;
++        e.frame = frame;
++        ++stats.watchedHits;
++        stats.skippedBytes += size;
++        if (verify) {
++          ++stats.verified;
++          const uint64_t fresh = hash();
++          if (fresh != e.hash) { ++stats.mismatches; e.hash = fresh; }
++        }
++        return e.hash;
++      }
++      // written: churn bookkeeping, then hash again below
++      e.churn = frame - e.hashFrame <= kChurnFrames ? e.churn + 1 : 1;
++      if (e.churn >= kChurnLimit) {
++        e.churn = 0;
++        e.dynamicUntil = frame + kDynamicFrames;
++        ++stats.becameDynamic;
++      }
++    }
++    e.watched = false;
++    if (watch && frame >= e.dynamicUntil) {
++      // arm first, then read the bytes (write_watch.h): a write racing the hash is stamped later
++      e.checkedSeq = Watch::write_seq();
++      e.stamp = Watch::arm(address, size);
++      e.watched = true;
++    } else if (watch) {
++      ++stats.dynamicHashes;
++    }
++    e.hash = hash();
++    e.frame = frame;
++    e.hashFrame = frame;
++    ++stats.hashes;
++    stats.hashedBytes += size;
++    return e.hash;
++  }
++  void clear() { recent_ = {}; entries_.clear(); }
++  size_t size() const { return entries_.size(); }
++
++private:
++  struct Entry {
++    uint64_t hash = 0, frame = kNoFrame, hashFrame = 0, stamp = 0, checkedSeq = 0, dynamicUntil = 0;
++    uint32_t churn = 0;
++    bool watched = false;
++  };
++  std::unordered_map<uint64_t, Entry> entries_;
++  struct Recent { uint64_t key = 0; Entry* entry = nullptr; };
++  std::array<Recent, 1024> recent_{};
++};
++
++}  // namespace gfxvk::vk
+diff --git a/runtime/src/gfx/vulkan/sampler_filtering.h b/runtime/src/gfx/vulkan/sampler_filtering.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..10da9a287c36ceefb492e0138954b2c4f85cac06
+--- /dev/null
++++ b/runtime/src/gfx/vulkan/sampler_filtering.h
+@@ -0,0 +1,17 @@
++#pragma once
++#include <vulkan/vulkan.h>
++
++namespace gfxvk {
++inline bool sampler_nearest_only(bool integer, bool compare, bool linearSupported) {
++  // Comparison sampling has separate depth-comparison capabilities; the
++  // ordinary linear-filter feature requirement applies when compare is off.
++  return integer || (!compare && !linearSupported);
++}
++inline void restrict_sampler_filtering(VkSamplerCreateInfo& info, bool nearestOnly) {
++  if (!nearestOnly) return;
++  info.minFilter = info.magFilter = VK_FILTER_NEAREST;
++  info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
++  info.anisotropyEnable = VK_FALSE;
++  info.maxAnisotropy = 1.0f;
++}
++}
+diff --git a/runtime/src/gfx/vulkan/shaders.cpp b/runtime/src/gfx/vulkan/shaders.cpp
+index b51b101f61393cc04f7ddb524e51e555ad639e5e..6da306b5a832ebd3ada6f55cb3eb3b23d1d0c1f4 100644
+--- a/runtime/src/gfx/vulkan/shaders.cpp
++++ b/runtime/src/gfx/vulkan/shaders.cpp
+@@ -1,4 +1,7 @@
+ // Real Latte microcode -> Cemu GLSL -> SPIR-V for the Vulkan backend.
++#include "runtime.h"
++#include "write_watch.h"
++#include "program_hash_cache.h"
+ #include "shaders.h"
+ #include "mods/cemu_pack.h"
+ #include "mods/shader_interface.h"
+@@ -37,8 +40,13 @@ using Latte::REGADDR;
+ namespace {
+ std::unordered_map<uint64_t, std::unique_ptr<Shader>> shaders;
+ std::unordered_map<uint64_t, LatteFetchShader*> fetchShaders;
+-struct ProgramHash { uint64_t hash = 0, frame = ~uint64_t{0}; };
+-std::unordered_map<uint64_t, ProgramHash> programHashes;
++struct ProgramWatch {
++    static bool active() { return wwatch::active(); }
++    static uint64_t arm(uint32_t a, uint32_t n) { return wwatch::arm(a, n); }
++    static bool written_since(uint32_t a, uint32_t n, uint64_t stamp) { return wwatch::written_since(a, n, stamp); }
++    static uint64_t write_seq() { return wwatch::write_seq(); }
++};
++ProgramHashCache<ProgramWatch> programHashes;
+ struct LastShader {
+     const uint32_t* regs = nullptr;
+     LatteFetchShader* fetch = nullptr;
+@@ -187,13 +195,30 @@ void initialize_disk_cache() {
+ }
+ 
+ uint64_t program_hash(uint32_t address, uint32_t size, uint64_t frame) {
+-    // Include size: the same address can refer to different program ranges.
+-    auto& entry = programHashes[(uint64_t(address) << 32) | size];
+-    if (frame == ~uint64_t{0} || entry.frame != frame) {
+-        entry.hash = hash_bytes(ppc_ptr(address), size);
+-        entry.frame = frame;
++    // Include size: the same address can refer to different program ranges. Hashed again on a new
++    // frame only if the program's pages were written (WWHD_VK_PROGRAM_HASH_WATCH=0: every frame).
++    static const bool watch = [] {
++        const char* e = std::getenv("WWHD_VK_PROGRAM_HASH_WATCH");
++        return !e || std::strcmp(e, "0") != 0;
++    }();
++    static const bool verify = std::getenv("WWHD_VK_PROGRAM_HASH_VERIFY") != nullptr;
++    programHashes.watchEnabled = watch;
++    programHashes.verify = verify;
++    static const bool report = std::getenv("WWHD_VK_STATS") || std::getenv("WWHD_VK_CPU_ONLY_STATS");
++    static uint64_t reportedFrame = 0;
++    if (report && frame != ~uint64_t{0} && frame >= reportedFrame + 600) {
++        const auto& st = programHashes.stats;
++        if (reportedFrame)
++            ::log_msg("[vulkan program hash] %zu programs; lookups %llu, hashed %llu (every frame while written: %llu), "
++                      "unchanged by write watch %llu, same frame %llu; became dynamic %llu; verified %llu, mismatches %llu; hashed %.1f MiB, skipped %.1f MiB",
++                      programHashes.size(), (unsigned long long)st.lookups, (unsigned long long)st.hashes,
++                      (unsigned long long)st.dynamicHashes, (unsigned long long)st.watchedHits,
++                      (unsigned long long)st.frameHits, (unsigned long long)st.becameDynamic,
++                      (unsigned long long)st.verified, (unsigned long long)st.mismatches,
++                      st.hashedBytes / 1048576.0, st.skippedBytes / 1048576.0);
++        reportedFrame = frame;
+     }
+-    return entry.hash;
++    return programHashes.get(address, size, frame, [&] { return hash_bytes(ppc_ptr(address), size); });
+ }
+ // Shader keys (two levels, as Cemu's LatteShader.cpp base and auxiliary hashes, but exact about
+ // what our GLSL path reads; docs/vulkan.md, "Shader keys"):
+@@ -1054,6 +1079,21 @@ std::vector<uint8_t> pack_uniforms(const uint32_t* regs, const Shader& shader,
+     return data;
+ }
+ 
++bool program_hash_smoke_test() {
++    const auto addr=mem::host_alloc(4096,4096);
++    auto* bytes=mem::ptr(addr);
++    memset(bytes,0x91,4096);
++    for(uint64_t frame=1;frame<=16;++frame) {
++        if(frame==5)bytes[257]^=0xff;
++        if(frame==9) {
++            bytes[4095]^=0xff;
++            reset_shader_memoization();
++        }
++        if(program_hash(addr,4096,frame)!=hash_bytes(bytes,4096))return false;
++    }
++    return !programHashes.stats.mismatches;
++}
++
+ void reset_shader_memoization() {
+     stateMemo.reset();
+     lastFetch = {};
+diff --git a/runtime/src/gfx/vulkan/shaders.h b/runtime/src/gfx/vulkan/shaders.h
+index 129557d82666c8a137ccbc914bd64b9d386f7344..af26e24788550ee4a5e597ced2c6a759e7acd0d1 100644
+--- a/runtime/src/gfx/vulkan/shaders.h
++++ b/runtime/src/gfx/vulkan/shaders.h
+@@ -34,6 +34,7 @@ struct Shader {
+     std::string error;
+     bool ready() const { return dec && !spirv.empty() && error.empty(); }
+ };
++bool program_hash_smoke_test();
+ void select_renderer();
+ // Pass the renderer frame to revalidate program bytes once per frame. Omitting
+ // it keeps immediate revalidation for standalone callers and shader tools.
+diff --git a/runtime/src/gfx/vulkan/smoke.cpp b/runtime/src/gfx/vulkan/smoke.cpp
+index 801ee8dedd7fc866ebc3d72e7e01ca9855abd2ad..f5490946a86a7da0a71ff57f9997f87b7e172d0c 100644
+--- a/runtime/src/gfx/vulkan/smoke.cpp
++++ b/runtime/src/gfx/vulkan/smoke.cpp
+@@ -26,6 +26,7 @@ extern "C" void imp_gx2_GX2RCreateSurfaceUserMemory(Cpu*);
+ extern "C" void imp_gx2_GX2SetColorBuffer(Cpu*);
+ extern "C" void imp_gx2_GX2CopyColorBufferToScanBuffer(Cpu*);
+ 
++namespace gx2 { bool swap_backpressure_test(); }
+ namespace gfxvk {
+ extern uint64_t g_stat_full_checks, g_stat_uploads;
+ void request_tv_dump(const std::string&,int);
+@@ -396,18 +397,37 @@ void volume_target_check() {
+  require(other&&other!=s&&other->imageType==VK_IMAGE_TYPE_2D,"a 2D sampled view got the rendered volume");
+  fprintf(stderr,"[renderer smoke] volume render target slice, clear isolation and 3D sampling passed\n");
+ }
+-void triangle(Surface& s) {
++// Exercise texture selection through the actual fragment shader, not just view handles.
++uint8_t triangle(Surface& s,Surface* tex=nullptr,const uint32_t* words=nullptr) {
+  struct Resources {
+   VkShaderModule vs=VK_NULL_HANDLE,ps=VK_NULL_HANDLE;VkPipelineLayout layout=VK_NULL_HANDLE;VkPipeline pipeline=VK_NULL_HANDLE;
+-  ~Resources(){if(pipeline)vkDestroyPipeline(R.device,pipeline,nullptr);if(layout)vkDestroyPipelineLayout(R.device,layout,nullptr);if(vs)vkDestroyShaderModule(R.device,vs,nullptr);if(ps)vkDestroyShaderModule(R.device,ps,nullptr);}
++  VkDescriptorSetLayout dsl{}; VkSampler sampler{};
++  ~Resources(){if(sampler)vkDestroySampler(R.device,sampler,nullptr);if(dsl)vkDestroyDescriptorSetLayout(R.device,dsl,nullptr);if(pipeline)vkDestroyPipeline(R.device,pipeline,nullptr);if(layout)vkDestroyPipelineLayout(R.device,layout,nullptr);if(vs)vkDestroyShaderModule(R.device,vs,nullptr);if(ps)vkDestroyShaderModule(R.device,ps,nullptr);}
+  } objects;
+  auto module=[&](const char* glsl,bool vertex,VkShaderModule& result) {
+   std::string error;auto words=vk::compile_glsl(glsl,vertex,&error);if(words.empty())throw std::runtime_error("smoke GLSL compilation: "+error);
+   VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=words.size()*4;ci.pCode=words.data();vk_check(vkCreateShaderModule(R.device,&ci,nullptr,&result),"smoke shader module");
+  };
+  module("#version 450\nvoid main(){vec2 p[3]=vec2[3](vec2(-0.8,-0.8),vec2(0.8,-0.8),vec2(0,0.8));gl_Position=vec4(p[gl_VertexIndex],0,1);}",true,objects.vs);
+- module("#version 450\nlayout(location=0) out vec4 color;void main(){color=vec4(1,0,0,1);}",false,objects.ps);
+- VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};vk_check(vkCreatePipelineLayout(R.device,&layout,nullptr,&objects.layout),"smoke pipeline layout");
++ module(tex ? "#version 450\nlayout(set=0,binding=0) uniform sampler2DArray tex;layout(location=0) out vec4 color;void main(){color=texelFetch(tex,ivec3(0),0);}" : "#version 450\nlayout(location=0) out vec4 color;void main(){color=vec4(1,0,0,1);}",false,objects.ps);
++ VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
++ VkDescriptorSet set{};
++ if(tex){
++ VkDescriptorSetLayoutBinding binding{0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};
++ VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};sl.bindingCount=1;sl.pBindings=&binding;
++ vk_check(vkCreateDescriptorSetLayout(R.device,&sl,nullptr,&objects.dsl),"new layout");
++ VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};si.maxLod=1;
++vk_check(vkCreateSampler(R.device,&si,nullptr,&objects.sampler),"sampler");
++ transition_image(tex,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT);
++ auto view=sampled_texture_view(tex,words);
++ VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};ai.descriptorPool=R.descriptorPool;ai.descriptorSetCount=1;ai.pSetLayouts=&objects.dsl;
++ vk_check(vkAllocateDescriptorSets(R.device,&ai,&set),"allocate");
++ VkDescriptorImageInfo image{objects.sampler,view,tex->layout};
++ VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};write.dstSet=set;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;write.pImageInfo=&image;
++ vkUpdateDescriptorSets(R.device,1,&write,0,nullptr);
++  layout.setLayoutCount=1;layout.pSetLayouts=&objects.dsl;
++ }
++ vk_check(vkCreatePipelineLayout(R.device,&layout,nullptr,&objects.layout),"smoke pipeline layout");
+  VkPipelineShaderStageCreateInfo stages[2]{};
+  for(auto& stage:stages){stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;stage.pName="main";}
+  stages[0].stage=VK_SHADER_STAGE_VERTEX_BIT;stages[0].module=objects.vs;stages[1].stage=VK_SHADER_STAGE_FRAGMENT_BIT;stages[1].module=objects.ps;
+@@ -427,14 +447,18 @@ void triangle(Surface& s) {
+  transition_image(&s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+  VkRenderingAttachmentInfo target{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};target.imageView=layer_view(&s,0);target.imageLayout=s.layout;target.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;target.storeOp=VK_ATTACHMENT_STORE_OP_STORE;target.clearValue.color.float32[3]=1;
+  VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea=scissor;ri.layerCount=1;ri.colorAttachmentCount=1;ri.pColorAttachments=&target;
+- auto cmd=command_buffer();vkCmdBeginRendering(cmd,&ri);R.rendering=true;vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.pipeline);vkCmdDraw(cmd,3,1,0,0);end_encoder();mark_gpu_written(&s);flush();
++ auto cmd=command_buffer();vkCmdBeginRendering(cmd,&ri);R.rendering=true;vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.pipeline);
++ if(tex)vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.layout,0,1,&set,0,nullptr);
++ vkCmdDraw(cmd,3,1,0,0);end_encoder();mark_gpu_written(&s);flush();
+  auto pixels=read_image(s,VK_IMAGE_ASPECT_COLOR_BIT,4);
+  size_t center=(size_t(s.extent.height/2)*s.extent.width+s.extent.width/2)*4;
++ if(tex)return pixels[center];
+  require(pixels[center]==255&&pixels[center+1]==0&&pixels[center+2]==0&&pixels[center+3]==255,"triangle center pixel differs");
+  require(pixels[0]==0&&pixels[1]==0&&pixels[2]==0&&pixels[3]==255,"triangle background pixel differs");
+  size_t red=0;for(size_t i=0;i<pixels.size();i+=4)if(pixels[i]==255)++red;
+  require(red>size_t(s.extent.width)*s.extent.height/5&&red<size_t(s.extent.width)*s.extent.height/2,"triangle rasterized area differs");
+  fprintf(stderr,"[renderer smoke] generated GLSL triangle/readback passed (%zu red pixels)\n",red);
++ return pixels[center];
+ }
+ void vertex_window_check(Surface& s) {
+  struct Resources {
+@@ -609,11 +633,20 @@ void dynamic_uniform_check(Surface& s) {
+ int renderer_smoke_test() {
+  try {
+   mem::init();
++  if (std::getenv("WWHD_SMOKE_SWAPS")) {
++      const bool ok=gx2::swap_backpressure_test() && !validation_error_count();
++      fprintf(stderr,"[swap smoke] %s\n",ok?"PASS":"FAIL");
++      fflush(stderr);
++      // The normal render worker is detached and lives until process exit.
++      std::_Exit(ok?0:1);
++  }
+   if (std::getenv("WWHD_SMOKE_SCAN_DUMPS")) { scan_dump_check(); return 0; }
+   user_surface_check();
+   compact_fetch_layout_check();
+   upload_arena_check();asynchronous_submission_check();buffer_cache_check();set_res_scale(1);latch_res_scale();
+   {
++   stream_seed_smoke_test();
++   sampler_smoke_test();
+    for (int kind=0;kind<3;++kind) {
+      auto& fallback=zero_texture(1,kind==1,kind==2);
+      auto bytes=read_image(fallback,fallback.aspect,4);
+@@ -642,6 +675,22 @@ int renderer_smoke_test() {
+            "RGBA8 linear and sRGB sampling views alias");
+    for(uint32_t mip=0;mip<2;++mip)for(uint32_t layer=0;layer<2;++layer)rgba_is(read_image(upload.s,VK_IMAGE_ASPECT_COLOR_BIT,4,mip,layer),rgba,"guest mip/layer upload differs");
+    fprintf(stderr,"[renderer smoke] guest upload, two mips and two layers passed\n");
++   {
++    Image data(16,16,0x1a,false,2,2), dest(32,32,0x1a);
++    auto& src=data.s;
++    transition_image(&src,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
++    for(unsigned l=0;l<2;l++)for(unsigned m=0;m<2;m++){
++        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,m,1,l,1};
++        VkClearColorValue cv{};cv.float32[0]=(10.f+40.f*m+100.f*l)/255.f;cv.float32[3]=1;
++        vkCmdClearColorImage(command_buffer(),src.image,src.layout,&cv,1,&range);
++    }
++    for(unsigned l=0;l<2;l++)for(unsigned m=0;m<2;m++){
++        uint32_t words[7]={5,0x1au<<26,0,0,(m<<28)|(1u<<19)|(2u<<22)|(3u<<25),1u|(l<<4)|(1u<<17),0};
++        auto red=triangle(dest.s,&src,words);
++        fprintf(stderr,"[range] baseMip=%u baseLayer=%u expected=%u sampled=%u\n",m,l,10+40*m+100*l,red);
++        require(red==10+40*m+100*l,"subresource mismatch");
++    }
++   }
+    // Use the public surface cache so the public invalidation path sees this fixture.
+    SurfaceDesc cacheDesc;
+    cacheDesc.addr=upload.s.addr;cacheDesc.mipAddr=upload.s.mipAddr;
+@@ -667,6 +716,99 @@ int renderer_smoke_test() {
+     rgba_is(read_image(*cached,VK_IMAGE_ASPECT_COLOR_BIT,4,0,layer),rgba,"mip invalidation changed the base image");
+     rgba_is(read_image(*cached,VK_IMAGE_ASPECT_COLOR_BIT,4,1,layer),changedMip,"invalidated mip guest upload differs");
+    }
++   {
++    auto relocated = cacheDesc;
++    relocated.mipAddr=mem::host_alloc(65536,256);
++    memset(mem::ptr(relocated.mipAddr),203,65536);
++    ++R.frame;
++    invalidate(2,relocated.mipAddr,65536);
++    auto* moved=find_or_create_surface(relocated,false);
++    upload_surface(moved);
++    const uint8_t fresh[4]={203,203,203,203};
++    rgba_is(read_image(*moved,VK_IMAGE_ASPECT_COLOR_BIT,4,1,0),fresh,"old mip address reused");
++    SurfaceDesc d{};
++    d.addr=mem::host_alloc(65536,256); d.width=d.pitch=16; d.height=1; d.format=0x1a; d.dim=1;
++    auto* two=find_or_create_surface(d,false);
++    d.dim=0;
++    auto* one=find_or_create_surface(d,false);
++    uint32_t words[7]={};
++    require(one!=two && sampled_texture_view(one,words),"1D backing image alias");
++    d.dim=1; d.height=16; d.addr=mem::host_alloc(65536,256);
++    memset(mem::ptr(d.addr),31,65536);
++    auto* rt=find_or_create_surface(d,true);
++    const float green[4]={0,1,0,1}; const uint8_t greenBytes[4]={0,255,0,255};
++    clear_image(*rt,green); flush();
++    invalidate(2,d.addr,65536);
++    upload_surface(rt);
++    rgba_is(read_image(*rt,VK_IMAGE_ASPECT_COLOR_BIT,4),greenBytes,"GPU-only texture invalidation lost pixels");
++    memset(mem::ptr(d.addr)+20,72,4);
++    invalidate(0x42,d.addr+20,4);
++    upload_surface(rt);
++    auto mixed=read_image(*rt,VK_IMAGE_ASPECT_COLOR_BIT,4);
++    require(mixed[20]==72 && mixed[23]==72 && !memcmp(&mixed[16],greenBytes,4) &&
++            !memcmp(&mixed[24],greenBytes,4),"partial CPU update overwrote GPU neighbours");
++    mem::ptr(d.addr)[25]=87;
++    invalidate(0x42,d.addr+25,1);
++    mixed=read_image(*rt,VK_IMAGE_ASPECT_COLOR_BIT,4);
++    require(mixed[24]==0 && mixed[25]==87 && mixed[26]==0 && mixed[27]==255 && mixed[23]==72,
++            "partial CPU byte update lost other GPU channels");
++    auto aliasDesc=d;
++    aliasDesc.format=0x41a;
++    auto* alias=find_or_create_surface(aliasDesc,true);
++    const float blue[4]={0,0,1,1};
++    clear_image(*alias,blue);
++    memset(mem::ptr(d.addr)+48,91,4);
++    invalidate(0x42,d.addr+48,4);
++    for(auto* image:{rt,alias}) {
++        auto bytes=read_image(*image,VK_IMAGE_ASPECT_COLOR_BIT,4);
++        require(bytes[46]==255 && bytes[45]==0 && bytes[48]==91 && bytes[51]==91 &&
++                bytes[54]==255,"CPU merge resurrected a stale linear/sRGB alias");
++    }
++    auto fixture=d;
++    std::vector<Surface*> entries;
++    for(int i=0;i<32;++i) {
++        fixture.addr=mem::host_alloc(4096,256);
++        auto* entry=find_or_create_surface(fixture,false);
++        upload_surface(entry);
++        entries.push_back(entry);
++    }
++    invalidate(2,entries[11]->addr+12,4);
++    for(int i=0;i<32;++i)require(entries[i]->dirty==(i==11),"interval index invalidated the wrong image");
++    invalidate(2,moved->mipAddr+8,4);
++    require(moved->dirty,"indexed relocated mip was missed");
++    R.frame+=4;
++    find_or_create_surface(fixture,false);
++    require(trim_texture_cache(1,0,3)>0 && entries[0]->evicted && !entries[0]->image &&
++            entries.back()->image && rt->image && rt->gpuWritten,"texture budget evicted pinned or GPU data");
++    fixture.addr=entries[0]->addr;
++    memset(mem::ptr(fixture.addr),77,4096);
++    auto* restored=find_or_create_surface(fixture,false);
++    require(restored==entries[0] && restored->image && !restored->evicted,"texture restore lost cache identity");
++    upload_surface(restored);
++    const uint8_t recovered[4]={77,77,77,77};
++    rgba_is(read_image(*restored,VK_IMAGE_ASPECT_COLOR_BIT,4),recovered,"restored image used stale guest data");
++    ss_reset_surfaces();
++    upload_surface(restored);
++    invalidate(2,fixture.addr+24,4);
++    require(restored->dirty,"stale interval index after snapshot reset");
++    fprintf(stderr,"[renderer smoke] indexed invalidation, pinning, eviction and restore passed\n");
++    memset(mem::ptr(d.addr),189,65536);
++    ++R.frame; invalidate(0x42,d.addr,65536);
++    auto* cpu=find_or_create_surface(d,false); upload_surface(cpu);
++    const uint8_t replaced[4]={189,189,189,189};
++    rgba_is(read_image(*cpu,VK_IMAGE_ASPECT_COLOR_BIT,4),replaced,"CPU replacement hidden by GPU copy");
++    set_res_scale(3);latch_res_scale();
++    d.addr=mem::host_alloc(65536,256);d.width=d.pitch=64;d.height=36;
++    auto* large=find_or_create_surface(d,true);
++    require(large->extent.width==192,"expected a 3x render target");
++    clear_image(*large,green);
++    memset(mem::ptr(d.addr),189,65536);
++    invalidate(0x42,d.addr,65536);
++    upload_surface(large);
++    rgba_is(read_image(*large,VK_IMAGE_ASPECT_COLOR_BIT,4),replaced,"3x CPU upload covered only a corner");
++    set_res_scale(1);latch_res_scale();
++    fprintf(stderr,"[renderer smoke] relocated mips, dimensions and GPU/CPU ownership passed\n");
++   }
+    fprintf(stderr,"[renderer smoke] upload cache and interior mip invalidation/readback passed\n");
+    {
+     // A buffer sampled (with a two-level descriptor) before anything rendered it, then rendered:
+@@ -746,7 +888,9 @@ int renderer_smoke_test() {
+   }
+   // Ensure deferred objects left by readback and stack-owned images are actually reclaimed.
+   command_buffer();flush();require(R.garbageBuffers.empty()&&R.garbageImages.empty()&&R.garbageCacheRegions.empty(),"deferred Vulkan resources were not reclaimed");
++  require(vk::program_hash_smoke_test(),"guest program mutation or reset left a stale hash");
+   save_pipeline_cache();
++  require(!validation_error_count(), "Vulkan validation reported errors");
+   fprintf(stderr,"[renderer smoke] PASS: actual device upload/clear/blit/depth/triangle/present\n");return 0;
+  }catch(const std::exception& e){fprintf(stderr,"[renderer smoke] FAIL: %s\n",e.what());try {command_buffer();flush();}catch(...){}return 1;}
+ }
+diff --git a/runtime/src/gfx/vulkan/surfaces.cpp b/runtime/src/gfx/vulkan/surfaces.cpp
+index 5fad2b2e5ec681f72800186b07a9b42631b16b95..2c350c7fb57f7b6ba36b3eee9137376b602ae131 100644
+--- a/runtime/src/gfx/vulkan/surfaces.cpp
++++ b/runtime/src/gfx/vulkan/surfaces.cpp
+@@ -1,5 +1,8 @@
+ #include "mods/cemu_pack.h"
+ // Guest surfaces backed by Vulkan images. LatteAddrLib supplies guest tiling geometry.
++#include "interval_index.h"
++#include "texture_budget.h"
++#include "attachment_view_usage.h"
+ #include "backend.h"
+ #include "buffer_cache.h"
+ #include "render_prof.h"
+@@ -494,6 +497,7 @@ void create_surface_image(Surface* s, bool forRendering, VkExtent3D explicitExte
+     if(s->mips>maxMips)throw std::runtime_error("GX2 surface requests too many mip levels");
+     VkFormatProperties properties{}; vkGetPhysicalDeviceFormatProperties(R.physicalDevice,s->fmt.pixel,&properties);
+     auto features=properties.optimalTilingFeatures;
++    s->linearFilter=(features&VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)!=0;
+     VkFormatFeatureFlags required=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_TRANSFER_SRC_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+     auto attachment=s->fmt.depth?VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+     if(forRendering)required|=attachment;
+@@ -512,6 +516,7 @@ void create_surface_image(Surface* s, bool forRendering, VkExtent3D explicitExte
+     try {
+         check_vk(vkCreateImage(R.device,&imageInfo,nullptr,&s->image),"create image");
+         VkMemoryRequirements needs{};vkGetImageMemoryRequirements(R.device,s->image,&needs);
++        s->imageBytes=needs.size;
+         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};allocation.allocationSize=needs.size;
+         allocation.memoryTypeIndex=memory_type(needs.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+         check_vk(vkAllocateMemory(R.device,&allocation,nullptr,&s->memory),"allocate image memory");
+@@ -548,6 +553,10 @@ VkImageView layer_view(Surface* s,uint32_t layer) {
+         VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};info.image=s->image;
+         info.viewType=s->imageType==VK_IMAGE_TYPE_1D?VK_IMAGE_VIEW_TYPE_1D:VK_IMAGE_VIEW_TYPE_2D;info.format=s->fmt.pixel;
+         info.subresourceRange={s->aspect,0,1,layer,1};
++        static const bool restrictUsage=attachment_view_usage_wanted(R.properties.vendorID,getenv("WWHD_VK_ATTACHMENT_VIEW_USAGE"));
++        VkImageViewUsageCreateInfo viewUsage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
++        viewUsage.usage=attachment_view_usage(s->usage,s->fmt.depth);
++        if(restrictUsage && viewUsage.usage)info.pNext=&viewUsage;
+         check_vk(vkCreateImageView(R.device,&info,nullptr,&s->layerViews[layer]),"create attachment layer view");
+     }
+     return s->layerViews[layer];
+@@ -575,7 +584,7 @@ VkImageView sampled_texture_view(Surface* s,const uint32_t* texWords) {
+         throw std::runtime_error("Vulkan sampled cube requires a cube-compatible backing image");
+     uint32_t selectors[4]={uint32_t(w4.get_DST_SEL_X()),uint32_t(w4.get_DST_SEL_Y()),uint32_t(w4.get_DST_SEL_Z()),uint32_t(w4.get_DST_SEL_W())};
+     static const VkComponentSwizzle mapping[8]={VK_COMPONENT_SWIZZLE_R,VK_COMPONENT_SWIZZLE_G,VK_COMPONENT_SWIZZLE_B,VK_COMPONENT_SWIZZLE_A,VK_COMPONENT_SWIZZLE_ZERO,VK_COMPONENT_SWIZZLE_ONE,VK_COMPONENT_SWIZZLE_ZERO,VK_COMPONENT_SWIZZLE_ZERO};
+-    uint32_t key=uint32_t(type)<<12;for(unsigned i=0;i<4;++i)key|=(s->fmt.depth?i:selectors[i])<<(i*3);
++    uint64_t key=uint64_t(type)<<12;for(unsigned i=0;i<4;++i)key|=(s->fmt.depth?i:selectors[i])<<(i*3);
+     // A GPU-written RGBA8 image may be reused through its linear or sRGB alias.
+     // Texture decode follows the sampling descriptor, independent of the attachment.
+     VkFormat viewFormat = s->fmt.pixel;
+@@ -589,6 +598,21 @@ VkImageView sampled_texture_view(Surface* s,const uint32_t* texWords) {
+             viewFormat = w4.get_FORCE_DEGAMMA() ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+     }
+     if (viewFormat != s->fmt.pixel) key |= 1u << 16;
++    // GX2 has inclusive mip and slice bounds. Shader level/layer zero is
++    // relative to this view, including for an array with only one visible layer.
++    Latte::LATTE_SQ_TEX_RESOURCE_WORD5_N w5;
++    memcpy(&w5,texWords+5,sizeof(w5));
++    uint32_t firstMip=std::min<uint32_t>(w4.get_BASE_LEVEL(),s->mips-1);
++    uint32_t lastMip=std::clamp<uint32_t>(w5.get_LAST_LEVEL(),firstMip,s->mips-1);
++    uint32_t firstLayer=threeD?0:std::min<uint32_t>(w5.get_BASE_ARRAY(),s->arrayLayers-1);
++    uint32_t lastLayer=std::clamp<uint32_t>(w5.get_LAST_ARRAY(),firstLayer,s->arrayLayers-1);
++    uint32_t layers=(type==VK_IMAGE_VIEW_TYPE_1D||type==VK_IMAGE_VIEW_TYPE_2D||threeD)?1:lastLayer-firstLayer+1;
++    if(cube) {
++        firstLayer-=firstLayer%6;
++        layers=type==VK_IMAGE_VIEW_TYPE_CUBE?6:std::min(s->arrayLayers-firstLayer,((lastLayer-firstLayer)/6+1)*6);
++    }
++    key|=(uint64_t(firstMip)<<17)|(uint64_t(lastMip)<<21)|
++         (uint64_t(firstLayer)<<25)|(uint64_t(layers-1)<<38);
+     auto found=s->sampledViews.find(key);if(found!=s->sampledViews.end())return found->second;
+     VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};info.image=s->image;info.viewType=type;info.format=viewFormat;
+     VkImageViewUsageCreateInfo sampledUsage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+@@ -596,8 +620,8 @@ VkImageView sampled_texture_view(Surface* s,const uint32_t* texWords) {
+     if (viewFormat != s->fmt.pixel) info.pNext = &sampledUsage;
+     // Comparison samplers require a depth-only, identity-component view.
+     if(!s->fmt.depth)info.components={mapping[selectors[0]],mapping[selectors[1]],mapping[selectors[2]],mapping[selectors[3]]};
+-    uint32_t layers=(type==VK_IMAGE_VIEW_TYPE_1D||type==VK_IMAGE_VIEW_TYPE_2D||threeD)?1:type==VK_IMAGE_VIEW_TYPE_CUBE?6:s->arrayLayers;
+-    info.subresourceRange={VkImageAspectFlags(s->fmt.depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT),0,s->mips,0,layers};
++    info.subresourceRange={VkImageAspectFlags(s->fmt.depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT),
++                           firstMip,lastMip-firstMip+1,firstLayer,layers};
+     VkImageView view=VK_NULL_HANDLE;check_vk(vkCreateImageView(R.device,&info,nullptr,&view),"create sampled texture view");s->sampledViews.emplace(key,view);return view;
+ }
+ // ---------------------------------------------------------------- scaled copies without blits
+@@ -737,7 +761,7 @@ VkPipeline depth_copy_pipeline(const FormatInfo& fmt,bool stencilPass) {
+ // a 2D view of one level and layer of a depth/stencil surface, for sampling one aspect; kept with the
+ // surface's other sampled views (destroyed with its image) under keys sampled_texture_view never makes
+ VkImageView depth_copy_source_view(Surface* s,VkImageAspectFlags aspect,uint32_t level,uint32_t layer) {
+-    const uint32_t key=0x80000000u|(aspect==VK_IMAGE_ASPECT_STENCIL_BIT?0x40000000u:0)|(level<<20)|layer;
++    const uint64_t key=(1ull<<63)|(aspect==VK_IMAGE_ASPECT_STENCIL_BIT?1ull<<62:0)|(uint64_t(level)<<32)|layer;
+     if(auto it=s->sampledViews.find(key);it!=s->sampledViews.end())return it->second;
+     VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};info.image=s->image;info.viewType=VK_IMAGE_VIEW_TYPE_2D;info.format=s->fmt.pixel;
+     info.subresourceRange={aspect,level,1,layer,1};
+@@ -890,6 +914,7 @@ static Surface* rescale(Surface* s) {
+     try { resample(s,&replacement,s->arrayLayers,1,1,0,0); }
+     catch(...) { destroy_surface_image(&replacement);throw; }
+     destroy_surface_image(s);
++    s->imageBytes=replacement.imageBytes;s->linearFilter=replacement.linearFilter;
+     s->image=replacement.image;s->memory=replacement.memory;s->view=replacement.view;
+     s->extent=replacement.extent;s->layout=replacement.layout;s->usage=replacement.usage;s->createFlags=replacement.createFlags;s->scale=replacement.scale;s->ax=replacement.ax;s->ay=replacement.ay;s->sx=replacement.sx;s->sy=replacement.sy;
+     forget_texture_views();return s;
+@@ -926,6 +951,67 @@ static Surface* adopt_newer_alias(Surface* s) {
+     mark_gpu_written(s);
+     return s;
+ }
++// Surface nodes are stable. Only their Vulkan images can be evicted.
++// A small insertion tail avoids rebuilding a large index for every new texture.
++using SurfaceIndex=IntervalIndex<Surface*>;
++static SurfaceIndex footprintIndex;
++static std::vector<Surface*> pendingSurfaces;
++static void reset_footprints() {
++    footprintIndex.clear();
++    pendingSurfaces.clear();
++}
++static Surface* touch_surface(Surface* s) {
++    if(s->evicted) {
++        create_surface_image(s,false);
++        s->evicted=false;
++        s->dirty=true;
++        s->lastCheckedFrame=~0ull;
++    }
++    s->lastUsed=R.frame;
++    return s;
++}
++// Only reclaim images whose entire contents can be reconstructed from guest RAM.
++// Nodes and guest footprints stay live; descriptor storage retires with its submission.
++uint64_t trim_texture_cache(uint64_t budget, uint64_t idle, uint64_t pin) {
++    std::vector<Surface*> textures;
++    std::vector<texture_budget::Candidate> candidates;
++    uint64_t total=0;
++    for(auto& [addr,ptr]:R.surfaces) {
++        auto* s=ptr.get();
++        if(!s->image || !s->watched || s->gpuWritten || s->isDepth ||
++           s->extent.width!=s->width || s->extent.height!=s->height)continue;
++        candidates.push_back({s->lastUsed,s->imageBytes,textures.size()});
++        textures.push_back(s);
++        total+=s->imageBytes;
++    }
++    if(!idle && (!budget || total<=budget))return 0;
++    uint64_t released=0;
++    for(size_t index:texture_budget::select(std::move(candidates),total,R.frame,budget,idle,pin)) {
++        Surface* s=textures[index];
++        released+=s->imageBytes;
++        destroy_surface_image(s);
++        s->evicted=true;
++        s->dirty=true;
++        s->lastCheckedFrame=~0ull;
++    }
++    return released;
++}
++void texture_budget_step() {
++    static const auto policy=[] {
++        VkPhysicalDeviceMemoryProperties props{};
++        vkGetPhysicalDeviceMemoryProperties(R.physicalDevice,&props);
++        uint64_t bytes=0;
++        for(uint32_t i=0;i<props.memoryHeapCount;++i)
++            if(props.memoryHeaps[i].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
++                bytes=std::max<uint64_t>(bytes,props.memoryHeaps[i].size);
++        auto p=texture_budget::policy(false,getenv("WWHD_VK_TEXTURE_BUDGET"),bytes,0,-1);
++        if(auto* mb=getenv("WWHD_VK_TEXTURE_BUDGET_MB");mb && atoi(mb)>0)
++            p.budget=uint64_t(std::min(atoi(mb),65536))<<20;
++        return p;
++    }();
++    if(policy.on && R.frame%policy.every==0)
++        trim_texture_cache(policy.budget,policy.idle,policy.pin);
++}
+ Surface* find_or_create_surface(const SurfaceDesc& d,bool forRendering) {
+     if(!d.addr)return nullptr;
+     auto range=R.surfaces.equal_range(d.addr);
+@@ -935,8 +1021,12 @@ Surface* find_or_create_surface(const SurfaceDesc& d,bool forRendering) {
+     // (sampled_texture_view cannot view a 2D image as a volume or the other way round)
+     auto dimType=[](uint32_t dim){auto e=static_cast<Latte::E_DIM>(dim);
+         return e==Latte::E_DIM::DIM_1D||e==Latte::E_DIM::DIM_1D_ARRAY?VK_IMAGE_TYPE_1D:e==Latte::E_DIM::DIM_3D?VK_IMAGE_TYPE_3D:VK_IMAGE_TYPE_2D;};
++    const bool cube=static_cast<Latte::E_DIM>(d.dim)==Latte::E_DIM::DIM_CUBEMAP;
++    auto compatible=[&](Surface* s) {
++        return s->imageType==dimType(d.dim) && (!cube || (s->createFlags&VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT));
++    };
+     auto consider=[&](Surface* s){
+-        if(s->imageType!=dimType(d.dim))return;
++        if(!compatible(s))return;
+         if(!rendered||score(s)>score(rendered))rendered=s;};
+     for(auto it=range.first;it!=range.second;++it) {
+         auto* s=it->second.get();
+@@ -945,22 +1035,31 @@ Surface* find_or_create_surface(const SurfaceDesc& d,bool forRendering) {
+         // a render target is one level: don't adopt a texture made first by sampling the address
+         // with a mip chain (rendering would define level 0 only; see metal_surfaces.mm, issue #47)
+         if(forRendering&&s->mips>1)continue;
+-        // a volume and a 2D array of the same size are different images (a volume's slices are its depth)
+-        bool sameVolume=(s->imageType==VK_IMAGE_TYPE_3D)==(dimType(d.dim)==VK_IMAGE_TYPE_3D);
+-        if(s->width==d.width&&s->height==d.height&&s->format==d.format&&s->slices==d.slices&&sameVolume&&
++        if(!compatible(s)) continue;
++        // Match the backing layout separately from the requested view. Render
++        // registers don't always describe pitch/swizzle like sampler registers.
++        // Preserve GPU aliases, but never decode new guest bytes with old geometry.
++        if(!s->gpuWritten && (s->pitch!=d.pitch || s->tileMode!=d.tileMode ||
++                s->swizzle!=d.swizzle || (d.mips>1 && s->mipAddr!=d.mipAddr))) continue;
++        if(s->width==d.width&&s->height==d.height&&s->format==d.format&&s->slices==d.slices&&
+            (forRendering||s->mips>=d.mips||s->gpuWritten)) {
+-            if(forRendering)return adopt_newer_alias(rescale(s));
++            if(forRendering)return adopt_newer_alias(rescale(touch_surface(s)));
+             if(!exact||s->writeSeq>exact->writeSeq)exact=s;
+         } else if(!forRendering&&s->gpuWritten&&(s->format&0x3f)==(d.format&0x3f))consider(s);
+     }
+-    if(exact&&(exact->gpuWritten||!rendered||exact->writeSeq>rendered->writeSeq))return exact->gpuWritten?adopt_newer_alias(exact):exact;
+-    if(rendered)return rendered;if(exact)return exact;
++    if(exact&&(exact->gpuWritten||!rendered||exact->writeSeq>rendered->writeSeq)) {
++        touch_surface(exact);
++        return exact->gpuWritten?adopt_newer_alias(exact):exact;
++    }
++    if(rendered)return touch_surface(rendered);
+     auto s=std::make_unique<Surface>();
+     s->addr=d.addr;s->mipAddr=d.mipAddr;s->width=std::max(d.width,1u);s->height=std::max(d.height,1u);
+     s->slices=std::max(d.slices,1u);s->pitch=d.pitch;s->mips=forRendering?1:std::max(d.mips,1u);
+     s->format=d.format;s->dim=d.dim;s->tileMode=d.tileMode;s->swizzle=d.swizzle;s->isDepth=d.isDepth;
+     s->fmt=format_info(d.format,d.isDepth);create_surface_image(s.get(),forRendering);
+     auto* raw=s.get();R.surfaces.emplace(d.addr,std::move(s));
++    raw->lastUsed=R.frame;
++    pendingSurfaces.push_back(raw);
+     // format views of one guest surface (adopt_newer_alias): flag them once, so lookups stay cheap
+     if(!raw->isDepth&&!raw->fmt.compressed&&raw->fmt.convert==Convert::NONE) {
+         auto views=R.surfaces.equal_range(d.addr);
+@@ -986,6 +1085,37 @@ static uint32_t mip_base(Surface* s,uint32_t level) {
+     cached.address=address;cached.addressValid=true;
+     return cached.address;
+ }
++// Host-coherent, submission-owned slices retire with the command buffer.
++// Keep a per-submission cap so a loading burst cannot grow every arena forever.
++static void upload_pixels(Surface* s, const std::vector<uint8_t>& packed,
++                          std::vector<VkBufferImageCopy>& copies) {
++    static const uint64_t cap=[]() -> uint64_t {
++        const char* mode=getenv("WWHD_VK_TEXTURE_STAGING");
++        if(mode && !strcmp(mode,"buffer"))return 0;
++        const char* mb=getenv("WWHD_VK_TEXTURE_STAGING_MB");
++        return uint64_t(mb?std::clamp(atoi(mb),0,256):16)<<20;
++    }();
++    static uint64_t generation=~0ull, used=0;
++    const auto cmd=command_buffer();
++    if(generation!=R.submissionGeneration) { generation=R.submissionGeneration;used=0; }
++    Buffer separate{};
++    UploadSlice slice;
++    if(packed.size()<=cap-used && 16%std::max(1u,uint32_t(s->fmt.hostBytesPerBlock))==0) {
++        slice=allocate_upload(packed.size(),16);
++        used+=packed.size();
++    } else {
++        separate=create_buffer(packed.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
++                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++        slice={separate.buffer,0,separate.size,separate.mapped};
++        defer_buffer(separate);
++    }
++    if(!slice.mapped)throw std::runtime_error("Vulkan texture staging allocation is not mapped");
++    memcpy(slice.mapped,packed.data(),packed.size());
++    for(auto& region:copies)region.bufferOffset+=slice.offset;
++    rprof::add_upload(rprof::kUpTexture,packed.size());
++    vkCmdCopyBufferToImage(cmd,slice.buffer,s->image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                           uint32_t(copies.size()),copies.data());
++}
+ void upload_surface(Surface* s) {
+     if(!s||!s->image||s->gpuWritten)return;
+     // All callers, including render attachments, share the once-per-frame
+@@ -1026,6 +1156,20 @@ void upload_surface(Surface* s) {
+     for(uint32_t level=0;level<levels;++level)
+         hash=(hash^content_hash(mem::ptr(ranges[level].first),size_t(ranges[level].second)))*1099511628211ull;
+     if(!s->dirty&&hash==s->contentHash)return;
++    if(s->extent.width!=s->width || s->extent.height!=s->height) {
++        Surface temp{};
++        temp.addr=s->addr;temp.width=s->width;temp.height=s->height;temp.pitch=s->pitch;
++        temp.dim=s->dim;temp.slices=s->slices;temp.format=s->format;temp.fmt=s->fmt;
++        temp.tileMode=s->tileMode;temp.swizzle=s->swizzle;temp.isDepth=s->isDepth;
++        create_surface_image(&temp,false);
++        try {
++            upload_surface(&temp);
++            resample(&temp,s,s->arrayLayers);
++        } catch(...) {destroy_surface_image(&temp);throw;}
++        destroy_surface_image(&temp);
++        s->contentHash=hash;s->writeSeq=next_write_seq();s->dirty=false;
++        return;
++    }
+     end_encoder();transition_image(s,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+     for(uint32_t level=0;level<s->mips;++level) {
+         std::vector<uint8_t> data;uint32_t w,h,slices;decode_level(s,level,mip_base(s,level),data,w,h,slices);
+@@ -1043,12 +1187,7 @@ void upload_surface(Surface* s) {
+             packed=std::move(data);
+             VkBufferImageCopy copy{};copy.imageSubresource={s->aspect,level,0,layers};copy.imageExtent={w,h,threeD?slices:1};copies.push_back(copy);
+         }
+-        Buffer staging=create_buffer(packed.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+-        if(!staging.mapped){defer_buffer(staging);throw std::runtime_error("Vulkan texture staging allocation is not mapped");}
+-        memcpy(staging.mapped,packed.data(),packed.size());
+-        rprof::add_upload(rprof::kUpTexture,packed.size());
+-        vkCmdCopyBufferToImage(command_buffer(),staging.buffer,s->image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,uint32_t(copies.size()),copies.data());
+-        defer_buffer(staging);
++        upload_pixels(s,packed,copies);
+     }
+     transition_image(s,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+     s->contentHash=hash;s->writeSeq=next_write_seq();s->dirty=false;++g_stat_uploads;
+@@ -1261,51 +1400,209 @@ void copy_surface_impl(uint32_t srcAddr,uint32_t srcMip,uint32_t srcSlice,uint32
+ void copy_surface(uint32_t src,uint32_t srcMip,uint32_t srcSlice,uint32_t dst,uint32_t dstMip,uint32_t dstSlice) {
+     copy_surface_impl(src,srcMip,srcSlice,dst,dstMip,dstSlice);
+ }
+-void invalidate(uint32_t flags,uint32_t addr,uint32_t size) {
+-    buffer_cache_guest_invalidate(flags,addr,size);
+-    ++g_stat_invalidates;if(!(flags&2)||size>=0x10000000)return;
+-    uint64_t end=uint64_t(addr)+size;
+-    for(auto& [base,s]:R.surfaces) {
+-        if(s->gpuWritten||(base>=0xF4000000&&base<0xF6000000))continue;
+-        // Already pending a fresh upload/check: another write cannot further
+-        // invalidate it. Count only range checks that actually reset state.
+-        if(s->dirty&&s->lastCheckedFrame==~0ull)continue;
+-        uint64_t bytes=std::max<uint64_t>(s->dataSize,uint64_t(s->pitch)*s->height*s->fmt.bytesPerBlock);
+-        bool baseHit=uint64_t(base)<end&&uint64_t(addr)<uint64_t(base)+bytes;
+-        bool mipHit=false;
+-        if(!baseHit&&s->mipAddr&&s->mips>1) {
+-            // Validate all guest geometry before reading shared cached ranges.
+-            // Base bytes stay dynamic: dataSize and pitch can change separately.
+-            guest_level(s.get(),0);
+-            auto& layout=*s->guestLayout;
+-            if(layout.mipRangesComplete) {
+-                if(layout.mipRangeBegin<end&&uint64_t(addr)<layout.mipRangeEnd)
+-                    for(uint32_t level=1;level<s->mips&&!mipHit;++level) {
+-                        const auto& range=layout.levels[level];
+-                        mipHit=range.rangeBegin<end&&uint64_t(addr)<range.rangeEnd;
+-                    }
+-            } else {
+-                // Preserve the old early-hit loop while ranges are incomplete.
+-                // A full traversal publishes the coarse interval atomically.
++// One cached surface against an invalidated range [addr, end): whether the range reaches the
++// surface's base bytes or one of its mip levels. Fills the surface's cached mip ranges as it goes.
++static bool invalidation_hits(Surface* s,uint32_t base,uint32_t addr,uint64_t end) {
++    if((base>=0xF4000000&&base<0xF6000000))return false;
++    // Already pending a fresh upload/check: another write cannot further
++    // invalidate it. Count only range checks that actually reset state.
++    if(!s->gpuWritten&&s->dirty&&s->lastCheckedFrame==~0ull)return false;
++    uint64_t bytes=std::max<uint64_t>(s->dataSize,uint64_t(s->pitch)*s->height*s->fmt.bytesPerBlock);
++    if (s->gpuWritten) bytes=std::max<uint64_t>(bytes,guest_info(s,0).surfSize);
++    bool baseHit=uint64_t(base)<end&&uint64_t(addr)<uint64_t(base)+bytes;
++    bool mipHit=false;
++    if(!baseHit&&s->mipAddr&&s->mips>1) {
++        // Validate all guest geometry before reading shared cached ranges.
++        // Base bytes stay dynamic: dataSize and pitch can change separately.
++        guest_level(s,0);
++        auto& layout=*s->guestLayout;
++        if(layout.mipRangesComplete) {
++            if(layout.mipRangeBegin<end&&uint64_t(addr)<layout.mipRangeEnd)
+                 for(uint32_t level=1;level<s->mips&&!mipHit;++level) {
+-                    const auto& info=guest_info(s.get(),level);
+-                    uint64_t mip=mip_base(s.get(),level);
+-                    auto& range=layout.levels[level];
+-                    if(!range.rangeValid) {
+-                        range.rangeBegin=mip;range.rangeEnd=mip+info.surfSize;
+-                        range.rangeValid=true;++layout.mipRangesCached;
+-                        layout.mipRangeBegin=std::min(layout.mipRangeBegin,range.rangeBegin);
+-                        layout.mipRangeEnd=std::max(layout.mipRangeEnd,range.rangeEnd);
+-                    }
+-                    mipHit=mip<end&&uint64_t(addr)<mip+info.surfSize;
++                    const auto& range=layout.levels[level];
++                    mipHit=range.rangeBegin<end&&uint64_t(addr)<range.rangeEnd;
++                }
++        } else {
++            // Preserve the old early-hit loop while ranges are incomplete.
++            // A full traversal publishes the coarse interval atomically.
++            for(uint32_t level=1;level<s->mips&&!mipHit;++level) {
++                const auto& info=guest_info(s,level);
++                uint64_t mip=mip_base(s,level);
++                auto& range=layout.levels[level];
++                if(!range.rangeValid) {
++                    range.rangeBegin=mip;range.rangeEnd=mip+info.surfSize;
++                    range.rangeValid=true;++layout.mipRangesCached;
++                    layout.mipRangeBegin=std::min(layout.mipRangeBegin,range.rangeBegin);
++                    layout.mipRangeEnd=std::max(layout.mipRangeEnd,range.rangeEnd);
+                 }
+-                layout.mipRangesComplete=layout.mipRangesCached==s->mips-1;
++                mipHit=mip<end&&uint64_t(addr)<mip+info.surfSize;
+             }
++            layout.mipRangesComplete=layout.mipRangesCached==s->mips-1;
++        }
++    }
++    return baseHit||mipHit;
++}
++// Every guest byte invalidation_hits can test for a surface: its base bytes at their largest (the
++// level-0 size before the first upload sets dataSize) and all mip levels. The geometry of a cached
++// surface never changes after find_or_create_surface made it, so the footprint stays valid while the
++// surface set is the same. Anything unexpected gives the whole address space (always checked).
++static void invalidation_footprint(Surface* s,uint32_t base,uint64_t& lo,uint64_t& hi) {
++    lo=0;hi=~uint64_t{0};
++    try {
++        uint64_t bytes=std::max<uint64_t>(s->dataSize,uint64_t(s->pitch)*s->height*s->fmt.bytesPerBlock);
++        bytes=std::max<uint64_t>(bytes,guest_info(s,0).surfSize);
++        uint64_t l=base,h=uint64_t(base)+bytes;
++        if(s->mipAddr&&s->mips>1)
++            for(uint32_t level=1;level<s->mips;++level) {
++                const uint64_t mip=mip_base(s,level);
++                l=std::min(l,mip);h=std::max(h,mip+guest_info(s,level).surfSize);
++            }
++        lo=l;hi=h;
++    } catch(...) {}
++}
++// An explicit CPU + texture flush transfers only the announced guest bytes.
++// A texture barrier alone never discards a GPU producer. Preserve neighbouring
++// pixels in the device image, even for subrectangles in tiled memory.
++static void cpu_texture_update(Surface* s,uint64_t begin,uint64_t end) {
++    if(s->mips!=1 || !s->image || s->fmt.compressed)return;
++    auto info=guest_info(s,0);
++    if(s->pitch)info.pitch=s->pitch;
++    const auto tm=static_cast<Latte::E_HWTILEMODE>(info.hwTileMode);
++    const uint32_t bytes=s->fmt.bytesPerBlock;
++    if(!bytes)return;
++    const uint64_t length=linear_tile_mode(tm)?
++        ((uint64_t(s->slices-1)*info.height+s->height-1)*info.pitch+s->width)*bytes:info.surfSize;
++    if(!length || uint64_t(s->addr)+length>0x100000000ull)return;
++    if(begin<=s->addr && end>=uint64_t(s->addr)+length) {
++        s->gpuWritten=false;
++        s->lastCheckedFrame=~0ull;
++        s->dirty=true;
++        ++g_stat_invalidated_surfaces;
++        return;
++    }
++    // Only byte-identical colour formats can merge part of a texel without
++    // encoding the host depth/converted format back to the guest layout.
++    if(s->imageType!=VK_IMAGE_TYPE_2D || s->fmt.depth || s->fmt.convert!=Convert::NONE ||
++       s->fmt.hostBytesPerBlock!=bytes || begin>=uint64_t(s->addr)+length)return;
++    // An older linear/sRGB alias must not become the most recent writer
++    // while still holding stale neighbouring pixels.
++    adopt_newer_alias(s);
++    end_encoder();
++    std::vector<uint8_t> data;
++    std::vector<VkBufferImageCopy> copies;
++    const auto limit=[&](uint32_t x,uint32_t src,uint32_t dst) {return uint32_t(uint64_t(x)*dst/src);};
++    // Coalesce adjacent pixels into one transfer per run. Read back only
++    // when the caller overwrote fewer than all the channels of a pixel.
++    for(uint32_t z=0;z<s->arrayLayers;++z) {
++        std::vector<uint8_t> old;
++        LatteAddrLib::CachedSurfaceAddrInfo ci{};
++        if(Latte::TM_IsMacroTiled(tm))
++            LatteAddrLib::SetupCachedSurfaceAddrInfo(&ci,z,0,bytes*8,info.pitch,info.height,s->slices,
++                                                    1,tm,false,(s->swizzle>>8)&1,(s->swizzle>>9)&3);
++        for(uint32_t y=0;y<s->height;++y) {
++            uint32_t y0=limit(y,s->height,s->extent.height), y1=limit(y+1,s->height,s->extent.height);
++            if(y1==y0)continue;
++            uint32_t first=0, last=s->width;
++            if(linear_tile_mode(tm)) {
++                // A small linear flush often touches a single row in a large target.
++                const uint64_t row=uint64_t(s->addr)+(uint64_t(z)*info.height+y)*info.pitch*bytes;
++                if(row>=end || row+uint64_t(s->width)*bytes<=begin)continue;
++                if(begin>row)first=uint32_t((begin-row)/bytes);
++                last=uint32_t(std::min<uint64_t>(last,(end-row+bytes-1)/bytes));
++            }
++            std::vector<uint8_t> run;
++            uint32_t start=0;
++            auto finish=[&]() {
++                if(run.empty())return;
++                while(data.size()%4 || data.size()%bytes)data.push_back(0);
++                VkBufferImageCopy c{};
++                c.bufferOffset=data.size();
++                c.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,z,1};
++                c.imageOffset={int32_t(start),int32_t(y0),0};
++                c.imageExtent={uint32_t(run.size()/bytes),y1-y0,1};
++                copies.push_back(c);
++                for(auto row=y0;row<y1;++row)data.insert(data.end(),run.begin(),run.end());
++                run.clear();
++            };
++            for(uint32_t x=first;x<last;++x) {
++                const uint64_t pos=uint64_t(s->addr)+element_offset(info,tm,x,y,z,bytes*8,s->swizzle,&ci,false);
++                if(pos>=end || pos+bytes<=begin || pos+bytes>0x100000000ull) {finish();continue;}
++                auto* pixel=mem::ptr(uint32_t(pos));
++                if(begin>pos || end<pos+bytes) {
++                    if(old.empty())old=read_guest_texels(s,z,s->width,s->height);
++                    auto* merged=old.data()+(size_t(y)*s->width+x)*bytes;
++                    auto lo=std::max(begin,pos)-pos, hi=std::min(end,pos+bytes)-pos;
++                    memcpy(merged+lo,pixel+lo,hi-lo);
++                    pixel=merged;
++                }
++                auto x0=limit(x,s->width,s->extent.width),x1=limit(x+1,s->width,s->extent.width);
++                if(run.empty())start=x0;
++                for(auto col=x0;col<x1;++col)run.insert(run.end(),pixel,pixel+bytes);
++            }
++            finish();
++        }
++    }
++    if(copies.empty())return;
++    transition_image(s,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
++    upload_pixels(s,data,copies);
++    transition_image(s,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++    mark_gpu_written(s);
++    ++g_stat_invalidated_surfaces;
++}
++
++void invalidate(uint32_t flags,uint32_t addr,uint32_t size) {
++    buffer_cache_guest_invalidate(flags,addr,size);
++    ++g_stat_invalidates;
++    if(!(flags&2)||!size||size>=0x10000000)return;
++    const uint64_t end=uint64_t(addr)+size;
++    const bool cpu=flags&0x40;
++    auto hit=[&](Surface* s) {
++        return (!s->gpuWritten || cpu) && invalidation_hits(s,s->addr,addr,end);
++    };
++    auto visit=[&](Surface* s) {
++        if(!hit(s))return;
++        if(s->gpuWritten) {
++            cpu_texture_update(s,addr,end);
++            return;
++        }
++        s->dirty=true;
++        s->lastCheckedFrame=~0ull;
++        ++g_stat_invalidated_surfaces;
++    };
++    static const bool indexed=[] {
++        auto e=getenv("WWHD_VK_INVALIDATE_INDEX");
++        return !e||strcmp(e,"0")!=0;
++    }();
++    if(!indexed) {
++        for(auto& [base,s]:R.surfaces)visit(s.get());
++        return;
++    }
++    if(footprintIndex.size()+pendingSurfaces.size()!=R.surfaces.size() ||
++       pendingSurfaces.size()>=std::max<size_t>(16,footprintIndex.size()/16)) {
++        std::vector<SurfaceIndex::Entry> entries;
++        entries.reserve(R.surfaces.size());
++        for(auto& [base,s]:R.surfaces) {
++            uint64_t lo,hi;
++            invalidation_footprint(s.get(),base,lo,hi);
++            entries.push_back({lo,hi,s.get()});
++        }
++        footprintIndex.build(std::move(entries));
++        pendingSurfaces.clear();
++    }
++    static const bool verify=getenv("WWHD_VK_INVALIDATE_VERIFY")!=nullptr;
++    if(verify) {
++        std::vector<Surface*> found=pendingSurfaces;
++        footprintIndex.query(addr,end,[&](Surface* s){found.push_back(s);});
++        for(auto& [base,s]:R.surfaces) {
++            if(hit(s.get())&&std::find(found.begin(),found.end(),s.get())==found.end())
++                throw std::runtime_error("texture invalidation index missed a guest write");
+         }
+-        if(baseHit||mipHit) {s->dirty=true;s->lastCheckedFrame=~0ull;++g_stat_invalidated_surfaces;}
+     }
++    footprintIndex.query(addr,end,visit);
++    for(auto* s:pendingSurfaces)visit(s);
+ }
+ void ss_reset_surfaces() {
++    reset_footprints();
+     for(auto& [addr,s]:R.surfaces){s->guestLayout.reset();s->dirty=true;s->lastCheckedFrame=~0ull;}
+ }
+ } // namespace gfxvk
+diff --git a/runtime/src/gfx/vulkan/texture_budget.h b/runtime/src/gfx/vulkan/texture_budget.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0074ed6a163a699ef826dbb9d96fb2021b0a8df4
+--- /dev/null
++++ b/runtime/src/gfx/vulkan/texture_budget.h
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: MPL-2.0
++// The texture budget's choice (surfaces.cpp texture_budget_step, WWHD_VK_TEXTURE_BUDGET): which released-able
++// textures go, least recently looked up first. Pure, so it is tested without a GPU (runtime/tools/texture_budget_test.cpp).
++#pragma once
++#include <cstddef>
++#include <utility>
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++
++namespace gfxvk::texture_budget {
++
++struct Candidate {
++    uint64_t lastUsed = 0;  // frame of the last lookup
++    uint64_t bytes = 0;     // its image's allocation
++    size_t index = 0;       // the caller's
++};
++
++// Of all images that may be released (total: their bytes in all), those to release now: none looked up within the
++// last `pin` frames; least recently used first while the total is over `budget` (down to 90 % of it, so a total at
++// the edge does not release on every sweep); and, with idle != 0, every one unused for `idle` frames. budget 0:
++// no budget (idle release only).
++inline std::vector<size_t> select(std::vector<Candidate> all, uint64_t total, uint64_t frame, uint64_t budget,
++                                  uint64_t idle, uint64_t pin) {
++    std::vector<size_t> out;
++    std::erase_if(all, [&](const Candidate& c) { return c.lastUsed + pin > frame; });
++    std::sort(all.begin(), all.end(), [](const Candidate& a, const Candidate& b) {
++        return a.lastUsed != b.lastUsed ? a.lastUsed < b.lastUsed : a.index < b.index;
++    });
++    const uint64_t target = budget - budget / 10;
++    bool over = budget && total > budget;
++    for (const auto& c : all) {
++        const bool idleOut = idle && c.lastUsed + idle <= frame;
++        if (!idleOut && !(over && total > target)) {
++            if (!idle) break;  // sorted by age: with no idle release nothing newer goes either
++            continue;
++        }
++        out.push_back(c.index);
++        total -= std::min(total, c.bytes);
++    }
++    return out;
++}
++
++// When and how the sweep runs. Desktop: only with WWHD_VK_TEXTURE_BUDGET=1 (budget a quarter of the device's memory
++// budget, release by age only past it, pin 3 frames, every 30 frames). Android: on by default (WWHD_VK_TEXTURE_BUDGET=0
++// turns it off): every 300 frames, textures unused for 300 frames go least recently used first while the total is
++// over max(RAM / 10, 384 MB), any unused for 7200 frames go regardless, and while the room above the system's
++// low-memory line is under 768 MB every texture unused for 300 frames goes. From Nycolazs/WindWakerHD-Android-Plus
++// e8d20b8 via GreenNaugahyde/ZeldaWWHDRecompAndroid v0.9.9 (db65d60, vk_surfaces.cpp evict_unused_textures), MPL-2.0.
++struct Policy {
++    bool on = false;
++    uint64_t budget = 0, idle = 0, pin = 3;
++    unsigned every = 30;  // frames between sweeps
++};
++constexpr uint64_t kAndroidPin = 300, kAndroidIdle = 7200, kAndroidMinBudget = 384ull << 20;
++constexpr int kAndroidTightMb = 768;
++// envOn: WWHD_VK_TEXTURE_BUDGET (nullptr unset); deviceBudget: a quarter of it is the desktop budget; ramBytes: the
++// device's memory (0 unknown); headroomMb: room above the low-memory line (-1 unknown)
++inline Policy policy(bool android, const char* envOn, uint64_t deviceBudget, uint64_t ramBytes, int headroomMb) {
++    Policy p;
++    const bool forcedOn = envOn && envOn[0] == '1' && !envOn[1];
++    const bool forcedOff = envOn && envOn[0] == '0' && !envOn[1];
++    if (android && !forcedOff && !forcedOn) {
++        p.on = true;
++        p.every = 300;
++        p.pin = kAndroidPin;
++        p.idle = headroomMb >= 0 && headroomMb < kAndroidTightMb ? kAndroidPin : kAndroidIdle;
++        p.budget = std::max<uint64_t>(ramBytes / 10, kAndroidMinBudget);
++        return p;
++    }
++    if (!forcedOn) return p;
++    p.on = true;
++    p.budget = deviceBudget / 4;
++    return p;
++}
++
++}  // namespace gfxvk::texture_budget
+diff --git a/runtime/src/gfx/vulkan/validation_diagnostics.h b/runtime/src/gfx/vulkan/validation_diagnostics.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d245ea9bb41050728317ac662337975e3466eff
+--- /dev/null
++++ b/runtime/src/gfx/vulkan/validation_diagnostics.h
+@@ -0,0 +1,25 @@
++#pragma once
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace gfxvk {
++// Retaining a bounded diagnostic copy must never consume normal validation output.
++class ValidationDiagnostics {
++public:
++    template<class Output>
++    void record(std::string_view message, Output&& output) {
++        output(message);
++        std::lock_guard lock(mutex_);
++        if (messages_.size() < 64) messages_.emplace_back(message.substr(0, 4096));
++    }
++    std::vector<std::string> snapshot() const {
++        std::lock_guard lock(mutex_);
++        return messages_;
++    }
++private:
++    mutable std::mutex mutex_;
++    std::vector<std::string> messages_;
++};
++}
+diff --git a/runtime/src/gx2/gx2_core.cpp b/runtime/src/gx2/gx2_core.cpp
+index c86d9b47b3bdea649c7189dea1b80c3c0ea20526..5cb8b86f5bbe806d5810078d531c4105fe00d823 100644
+--- a/runtime/src/gx2/gx2_core.cpp
++++ b/runtime/src/gx2/gx2_core.cpp
+@@ -305,7 +305,7 @@ static void execute_one(Op op, const uint32* p, uint32 n, ListWord word = {});
+ // queue that a render thread turns into Metal work. WWHD_NO_RENDER_THREAD=1 executes inline.
+ static const bool g_render_thread = getenv("WWHD_NO_RENDER_THREAD") == nullptr;
+ static std::mutex g_q_mutex;
+-static std::condition_variable g_q_cv, g_q_done_cv;
++static std::condition_variable g_q_cv, g_q_done_cv, g_swap_progress;
+ static std::vector<uint32> g_q_pending, g_q_work;
+ static bool g_q_waiting = false;
+ static uint64_t g_fence_issued = 0, g_fence_done = 0;
+@@ -739,6 +739,7 @@ static void execute_op(Op op, const uint32* p, uint32 n, ListWord word) {
+     case OP_SWAP:
+         if (n) render::set_frame_aspect(gx2::bitsf(p[0]));  // aspect ratio from the next frame on (aspect.cpp)
+         render::swap();
++        g_swap_progress.notify_all();
+         break;
+     case OP_SETUP_CONTEXT:
+         g_contexts[p[0]].assign(kNumRegs, 0);
+@@ -1112,6 +1113,36 @@ HLE(gx2, GX2DrawDone) {
+     render_sync(kSyncDrawDone);
+     ret(c, 1);
+ }
++// Reserve before enqueueing, including when several guest cores swap. Waiting
++// for a single vblank is insufficient when the renderer is multiple frames late.
++static uint64_t reserve_flip() {
++    for (;;) {
++        uint64_t due, swap;
++        {
++            std::lock_guard<std::mutex> lk(g_flip_mutex);
++            update_flips();
++            if (uncapped_benchmark() || g_pending_flips.size() < 2) {
++                g_pending_flips.push_back({vsync_index(), ++g_swap_count});
++                return g_swap_count;
++            }
++            due = flip_due(g_pending_flips.front());
++            swap = g_pending_flips.front().swap;
++        }
++        const auto deadline = tick_time(due);
++        if (deadline > std::chrono::steady_clock::now()) {
++            threads::park_sleep_until(deadline);
++        } else {
++            // Neither lock is held when reacquiring a guest core. Completion is
++            // atomic; a missed wake or a change to uncapped mode must also recover.
++            BlockingScope b;
++            std::unique_lock<std::mutex> lk(g_flip_mutex);
++            g_swap_progress.wait_for(lk, std::chrono::milliseconds(2), [swap] {
++                return render::frames_completed() >= swap;
++            });
++        }
++    }
++}
++
+ HLE(gx2, GX2SwapScanBuffers) {
+     // debug: WWHD_TRACE_SWAP=n logs the guest call chain of the first n swaps
+     static int trace = getenv("WWHD_TRACE_SWAP") ? atoi(getenv("WWHD_TRACE_SWAP")) : 0;
+@@ -1128,32 +1159,12 @@ HLE(gx2, GX2SwapScanBuffers) {
+         }
+         LOG("%s", buf);
+     }
++    const uint64_t swapNumber = reserve_flip();
+     float a = aspect::on_swap();  // aspect ratio of the next frame (game projections, render targets)
+     uint32 ab;
+     memcpy(&ab, &a, 4);
+     interp::step_done();
+     emit_host(OP_SWAP, {ab, 0u});  // 0: a new logic step (render-thread profiler; no hold passes at 30 fps)
+-    uint64_t front_due = 0;
+-    bool wait_for_slot = false;
+-    {
+-        std::lock_guard<std::mutex> lk(g_flip_mutex);
+-        update_flips();
+-        g_swap_count++;
+-        g_pending_flips.push_back({vsync_index(), g_swap_count});
+-        // The hardware swap blocks until a flip slot frees up (double buffering), which is what
+-        // paces games that never call GX2WaitForVsync. Without this the queue grows without
+-        // bound and the game logic free-runs far above the display rate.
+-        if (!uncapped_benchmark() && g_pending_flips.size() > 2) {
+-            front_due = flip_due(g_pending_flips.front());
+-            wait_for_slot = true;
+-        }
+-    }
+-    if (wait_for_slot) {
+-        BlockingScope b;
+-        threads::park_sleep_until(tick_time(front_due));
+-        std::lock_guard<std::mutex> lk(g_flip_mutex);
+-        update_flips();
+-    }
+     // debug: WWHD_LOG_SLOW_SWAP=ms logs swaps that came more than ms after the previous one
+     static const double slow_ms = getenv("WWHD_LOG_SLOW_SWAP") ? atof(getenv("WWHD_LOG_SLOW_SWAP")) : 0;
+     if (slow_ms > 0) {
+@@ -1161,17 +1172,53 @@ HLE(gx2, GX2SwapScanBuffers) {
+         auto now = std::chrono::steady_clock::now();
+         double ms = std::chrono::duration<double, std::milli>(now - prev).count();
+         prev = now;
+-        if (ms > slow_ms) LOG("[gx2] slow swap %llu: %.1f ms", (unsigned long long)g_swap_count, ms);
++        if (ms > slow_ms) LOG("[gx2] slow swap %llu: %.1f ms", (unsigned long long)swapNumber, ms);
+     }
+-    if (g_swap_count % 300 == 1) {
++    if (swapNumber % 300 == 1) {
+         static auto last = std::chrono::steady_clock::now();
+         auto now = std::chrono::steady_clock::now();
+         double s = std::chrono::duration<double>(now - last).count();
+         last = now;
+-        LOG("[gx2] frame %llu, %.1f swaps/s, swap interval %u, draws %llu", (unsigned long long)g_swap_count, 300 / s, g_swap_interval, (unsigned long long)g_stat_draws.load(std::memory_order_relaxed));
++        LOG("[gx2] frame %llu, %.1f swaps/s, swap interval %u, draws %llu", (unsigned long long)swapNumber, 300 / s, g_swap_interval, (unsigned long long)g_stat_draws.load(std::memory_order_relaxed));
+         if (getenv("WWHD_SCHED_STATS")) threads::report_sched();
+     }
+ }
++#ifdef WWHD_HAS_VULKAN
++// Isolated smoke process only. Stall the real render consumer for several vsyncs,
++// then require all 64 swaps to execute after the stall is released.
++namespace gx2 {
++bool swap_backpressure_test() {
++    if (!g_render_thread || uncapped_benchmark() || render::frames_completed()) return false;
++    std::unique_lock<std::recursive_mutex> stall(g_exec_mutex);
++    std::atomic<unsigned> issued{0};
++    std::thread producer([&] {
++        Cpu cpu{};
++        for (int i = 0; i < 64; ++i) {
++            imp_gx2_GX2SwapScanBuffers(&cpu);
++            ++issued;
++        }
++    });
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
++    while (issued < 2 && std::chrono::steady_clock::now() < deadline)
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    std::this_thread::sleep_for(std::chrono::milliseconds(70));
++    size_t depth;
++    {
++        std::lock_guard<std::mutex> lk(g_flip_mutex);
++        depth = g_pending_flips.size();
++    }
++    const bool bounded = issued == 2 && depth == 2 && render::frames_completed() == 0;
++    stall.unlock();
++    producer.join();
++    render_sync();
++    const auto done = render::frames_completed();
++    fprintf(stderr, "[swap smoke] stalled depth=%zu issued=%u completed=%llu\n",
++            depth, issued.load(), (unsigned long long)done);
++    return bounded && issued == 64 && done == 64;
++}
++} // namespace gx2
++#endif
++
+ HLE(gx2, GX2GetSwapStatus) {
+     std::lock_guard<std::mutex> lk(g_flip_mutex);
+     update_flips();
+diff --git a/runtime/tools/attachment_view_usage_test.cpp b/runtime/tools/attachment_view_usage_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdfa8ccedd36615d874e2f8de1ab8835679262d3
+--- /dev/null
++++ b/runtime/tools/attachment_view_usage_test.cpp
+@@ -0,0 +1,28 @@
++// issue #144: attachment views name their usage on Intel (attachment_view_usage.h)
++#include "gfx/vulkan/attachment_view_usage.h"
++#include <cassert>
++
++int main() {
++    using namespace gfxvk;
++    // default: Intel only
++    assert(attachment_view_usage_wanted(0x8086, nullptr));
++    assert(!attachment_view_usage_wanted(0x10DE, nullptr));
++    assert(!attachment_view_usage_wanted(0x1002, nullptr));
++    assert(!attachment_view_usage_wanted(0x106B, ""));
++    // WWHD_VK_ATTACHMENT_VIEW_USAGE=1 / =0 override the vendor check
++    assert(attachment_view_usage_wanted(0x10DE, "1"));
++    assert(!attachment_view_usage_wanted(0x8086, "0"));
++    assert(attachment_view_usage_wanted(0x8086, "auto"));
++    assert(!attachment_view_usage_wanted(0x10DE, "auto"));
++    // the one attachment bit, and only when the image has it (a view's usage is a subset of the image's)
++    const VkImageUsageFlags base =
++        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    assert(attachment_view_usage(base | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, true) ==
++           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
++    assert(attachment_view_usage(base | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, false) ==
++           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
++    assert(attachment_view_usage(base, true) == 0);
++    assert(attachment_view_usage(base, false) == 0);
++    assert(attachment_view_usage(base | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, true) == 0);
++    assert(attachment_view_usage(base | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, false) == 0);
++}
+diff --git a/runtime/tools/interval_index_test.cpp b/runtime/tools/interval_index_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce9cb670336a68d58127c39e62891ee72746417f
+--- /dev/null
++++ b/runtime/tools/interval_index_test.cpp
+@@ -0,0 +1,40 @@
++// interval_index.h: a query returns exactly the entries overlapping the range (brute force comparison
++// over random interval sets, including empty, nested, touching and whole-space intervals).
++#include "gfx/vulkan/interval_index.h"
++
++#include <cassert>
++#include <cstdio>
++#include <random>
++#include <set>
++#include <vector>
++
++int main() {
++  using Index = gfxvk::IntervalIndex<int>;
++  std::mt19937_64 rng(12345);
++  for (int round = 0; round < 400; ++round) {
++    const int n = int(rng() % 200);
++    const uint64_t space = round % 3 == 0 ? 64 : round % 3 == 1 ? 4096 : (uint64_t(1) << 33);
++    std::vector<Index::Entry> entries;
++    for (int i = 0; i < n; ++i) {
++      uint64_t lo = rng() % space, len = rng() % 5 == 0 ? 0 : rng() % (space / 4 + 1);
++      if (rng() % 50 == 0) { lo = 0; len = ~uint64_t{0}; }  // whole space (a footprint that failed)
++      entries.push_back({lo, len == ~uint64_t{0} ? len : lo + len, i});
++    }
++    Index index;
++    index.build(entries);
++    assert(index.size() == entries.size());
++    for (int q = 0; q < 200; ++q) {
++      const uint64_t a = rng() % (space + 8), b = a + rng() % (space / 2 + 2);
++      std::set<int> want, got;
++      for (const auto& e : entries)
++        if (e.hi > e.lo && e.lo < b && a < e.hi && b > a) want.insert(e.payload);
++      index.query(a, b, [&](int p) { assert(got.insert(p).second); });
++      assert(want == got);
++    }
++  }
++  Index empty;
++  empty.build({});
++  empty.query(0, 100, [](int) { assert(false); });
++  std::puts("interval_index_test: ok");
++  return 0;
++}
+diff --git a/runtime/tools/program_hash_cache_test.cpp b/runtime/tools/program_hash_cache_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a9cd6de577d03a6088944858b12b56217d20ec2
+--- /dev/null
++++ b/runtime/tools/program_hash_cache_test.cpp
+@@ -0,0 +1,123 @@
++// program_hash_cache.h: a program is hashed again exactly when its range may have been written; the
++// returned hash always equals a fresh hash of the current bytes at the frame's first lookup.
++#include "gfx/vulkan/program_hash_cache.h"
++
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++namespace {
++// fake write tracking over a small "guest memory": one stamp per 64-byte "page"
++struct FakeWatch {
++  static inline bool on = true;
++  static inline uint64_t clock = 1, seq = 0;
++  static inline std::vector<uint64_t> pages = std::vector<uint64_t>(128, 0);
++  static inline uint32_t arms = 0;
++  static bool active() { return on; }
++  static uint64_t arm(uint32_t a, uint32_t n) { ++arms; (void)a; (void)n; return clock++; }
++  static bool written_since(uint32_t a, uint32_t n, uint64_t stamp) {
++    for (uint32_t p = a / 64; p <= (a + n - 1) / 64; ++p)
++      if (pages[p] > stamp) return true;
++    return false;
++  }
++  static uint64_t write_seq() { return seq; }
++};
++uint8_t memory[8192];
++void write(uint32_t a, uint8_t v) {  // a guest write: the "fault" stamps the page
++  memory[a] = v;
++  FakeWatch::pages[a / 64] = FakeWatch::clock++;
++  ++FakeWatch::seq;
++}
++uint64_t hash_of(uint32_t a, uint32_t n) {
++  uint64_t h = 1469598103934665603ull;
++  for (uint32_t i = 0; i < n; ++i) h = (h ^ memory[a + i]) * 1099511628211ull;
++  return h;
++}
++}  // namespace
++
++int main() {
++  using Cache = gfxvk::vk::ProgramHashCache<FakeWatch>;
++  for (int i = 0; i < 8192; ++i) memory[i] = uint8_t(i * 7);
++  int hashed = 0;
++  auto get = [&](Cache& c, uint32_t a, uint32_t n, uint64_t frame) {
++    return c.get(a, n, frame, [&] { ++hashed; return hash_of(a, n); });
++  };
++  {
++    Cache c;
++    // first lookup hashes; later frames without writes do not, and agree with a fresh hash
++    assert(get(c, 512, 1024, 1) == hash_of(512, 1024) && hashed == 1);
++    for (uint64_t f = 2; f < 50; ++f) assert(get(c, 512, 1024, f) == hash_of(512, 1024));
++    assert(hashed == 1);
++    // a write outside the range: no rehash (the page scan finds nothing)
++    write(3000, 1);
++    assert(get(c, 512, 1024, 50) == hash_of(512, 1024) && hashed == 1);
++    // a write inside: the same frame keeps its result (the old once-per-frame contract) ...
++    write(600, 0xAA);
++    assert(get(c, 512, 1024, 50) != hash_of(512, 1024) && hashed == 1);
++    // ... the next frame sees the new bytes
++    assert(get(c, 512, 1024, 51) == hash_of(512, 1024) && hashed == 2);
++    assert(get(c, 512, 1024, 52) == hash_of(512, 1024) && hashed == 2);
++    // the last byte of the range counts, the byte after it does not
++    write(1535, 3);
++    assert(get(c, 512, 1024, 53) == hash_of(512, 1024) && hashed == 3);
++    write(1536, 3);
++    assert(get(c, 512, 1024, 54) == hash_of(512, 1024) && hashed == 3);
++    // same address, other size: its own entry
++    assert(get(c, 512, 512, 54) == hash_of(512, 512) && hashed == 4);
++    // frame ~0 (no frame contract): always hashed
++    assert(get(c, 512, 1024, Cache::kNoFrame) == hash_of(512, 1024) && hashed == 5);
++    assert(get(c, 512, 1024, Cache::kNoFrame) == hash_of(512, 1024) && hashed == 6);
++    // clear (save-state load): hashed again
++    c.clear();
++    assert(get(c, 512, 1024, 60) == hash_of(512, 1024) && hashed == 7);
++    // a small range (a fetch shader) is never watched: hashed once per frame as before
++    const uint32_t arms = FakeWatch::arms;
++    for (uint64_t f = 61; f < 66; ++f) assert(get(c, 6000, 48, f) == hash_of(6000, 48));
++    assert(hashed == 12 && FakeWatch::arms == arms);
++  }
++  {
++    // a range written every frame becomes dynamic: hashed every frame, not armed, still exact
++    Cache c;
++    hashed = 0;
++    const uint32_t armsBefore = FakeWatch::arms;
++    for (uint64_t f = 1; f <= 20; ++f) {
++      write(2400, uint8_t(f));
++      assert(get(c, 2304, 384, f) == hash_of(2304, 384));
++    }
++    assert(hashed == 20);
++    assert(c.stats.becameDynamic >= 1);
++    assert(FakeWatch::arms - armsBefore < 20);  // stopped arming once dynamic
++    // after the dynamic period it is watched again and unchanged frames skip the hash
++    const uint64_t later = 20 + Cache::kDynamicFrames + 1;
++    assert(get(c, 2304, 384, later) == hash_of(2304, 384));
++    const int h = hashed;
++    assert(get(c, 2304, 384, later + 1) == hash_of(2304, 384) && hashed == h);
++  }
++  {
++    // write tracking unavailable or switched off: the old behaviour (once per frame)
++    for (int mode = 0; mode < 2; ++mode) {
++      Cache c;
++      hashed = 0;
++      FakeWatch::on = mode != 0;
++      c.watchEnabled = mode == 1 ? false : true;
++      for (uint64_t f = 1; f <= 5; ++f) {
++        assert(get(c, 0, 256, f) == hash_of(0, 256));
++        assert(get(c, 0, 256, f) == hash_of(0, 256));
++      }
++      assert(hashed == 5);
++      FakeWatch::on = true;
++    }
++  }
++  {
++    // verify mode: a write the tracking missed (here: memory changed without a stamp) is caught
++    Cache c;
++    c.verify = true;
++    assert(get(c, 4096, 256, 1) == hash_of(4096, 256));
++    assert(get(c, 4096, 256, 2) == hash_of(4096, 256) && c.stats.verified == 1 && c.stats.mismatches == 0);
++    memory[4100] ^= 0xFF;  // no write() call: invisible to the fake tracking
++    assert(get(c, 4096, 256, 3) == hash_of(4096, 256) && c.stats.mismatches == 1);
++  }
++  std::puts("program_hash_cache_test: ok");
++  return 0;
++}
+diff --git a/runtime/tools/sampler_filtering_test.cpp b/runtime/tools/sampler_filtering_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..55834d537cde2e555a9c14ea1d15af5edbb0a3a3
+--- /dev/null
++++ b/runtime/tools/sampler_filtering_test.cpp
+@@ -0,0 +1,43 @@
++#include "gfx/vulkan/sampler_filtering.h"
++#include <cassert>
++#include <cstring>
++#include <initializer_list>
++
++int main() {
++  using namespace gfxvk;
++  VkSamplerCreateInfo requested{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
++  requested.minFilter = requested.magFilter = VK_FILTER_LINEAR;
++  requested.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
++  requested.anisotropyEnable = VK_TRUE;
++  requested.maxAnisotropy = 8.0f;
++  requested.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
++  requested.minLod = 2.0f;
++  requested.maxLod = 7.0f;
++  requested.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
++  // Ordinary non-filterable float images must reject every linear path,
++  // including mip interpolation and anisotropy, without integer border colors.
++  auto fallback = requested;
++  assert(sampler_nearest_only(false, false, false));
++  restrict_sampler_filtering(fallback, sampler_nearest_only(false, false, false));
++  assert(fallback.minFilter == VK_FILTER_NEAREST && fallback.magFilter == VK_FILTER_NEAREST);
++  assert(fallback.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST);
++  assert(!fallback.anisotropyEnable && fallback.maxAnisotropy == 1.0f);
++  assert(fallback.borderColor == requested.borderColor);
++  assert(fallback.addressModeU == requested.addressModeU);
++  assert(fallback.minLod == requested.minLod && fallback.maxLod == requested.maxLod);
++  // Filterable floating-point and depth comparison samplers retain their
++  // original settings, even if ordinary depth filtering is unsupported.
++  for (bool compare : {false, true}) {
++    auto unchanged = requested;
++    assert(!sampler_nearest_only(false, compare, true));
++    restrict_sampler_filtering(unchanged, sampler_nearest_only(false, compare, true));
++    assert(std::memcmp(&unchanged, &requested, sizeof(requested)) == 0);
++  }
++  auto comparison = requested;
++  assert(!sampler_nearest_only(false, true, false));
++  restrict_sampler_filtering(comparison, sampler_nearest_only(false, true, false));
++  assert(std::memcmp(&comparison, &requested, sizeof(requested)) == 0);
++  for (bool supported : {false, true})
++    for (bool compare : {false, true})
++      assert(sampler_nearest_only(true, compare, supported));
++}
+diff --git a/runtime/tools/texture_budget_test.cpp b/runtime/tools/texture_budget_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..94d1097b36b877ca8923d5319a0d95898dd62cbc
+--- /dev/null
++++ b/runtime/tools/texture_budget_test.cpp
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: MPL-2.0
++// Budget assertions from ZeldaWWHDRecomp v0.6.2 artistic_mips_test.cpp.
++#include "gfx/vulkan/texture_budget.h"
++#include <cassert>
++#include <cstdio>
++int main() {
++    // texture budget: pinned, least recently used first, down to 90 %, idle release
++    using gfxvk::texture_budget::Candidate;
++    using gfxvk::texture_budget::select;
++    std::vector<Candidate> all{{100, 40, 0}, {10, 30, 1}, {50, 30, 2}, {99, 20, 3}};
++    // total 120, budget 100: release oldest until <= 90 -> index 1 (120 -> 90)
++    assert((select(all, 120, 100, 100, 0, 3) == std::vector<size_t>{1}));
++    // budget 50: target 45 -> 1, 2 (120 -> 60 -> 30); 3 and 0 are pinned (used in the last 3 frames)
++    assert((select(all, 120, 100, 50, 0, 3) == std::vector<size_t>{1, 2}));
++    // within budget: nothing
++    assert(select(all, 120, 100, 200, 0, 3).empty());
++    // idle 60 frames, no budget: only 1 (unused for 90 frames; 2 for 50 stays)
++    assert((select(all, 120, 100, 0, 60, 3) == std::vector<size_t>{1}));
++    // pin larger than everything: nothing goes even far over budget
++    assert(select(all, 120, 100, 10, 0, 1000).empty());
++    // the sweep's policy: desktop off unless WWHD_VK_TEXTURE_BUDGET=1 (as before); Android on by default
++    using gfxvk::texture_budget::policy;
++    const uint64_t mib = 1ull << 20, gib = 1ull << 30;
++    {
++        auto p = policy(false, nullptr, 8 * gib, 16 * gib, -1);
++        assert(!p.on);
++        p = policy(false, "1", 8 * gib, 16 * gib, 100);
++        assert(p.on && p.budget == 2 * gib && p.idle == 0 && p.pin == 3 && p.every == 30);
++        assert(!policy(false, "0", 8 * gib, 16 * gib, -1).on && !policy(false, "yes", 8 * gib, 16 * gib, -1).on);
++        p = policy(true, nullptr, 4 * gib, 12 * gib, 2000);  // the Xiaomi 14: 12 GB, plenty of room
++        assert(p.on && p.every == 300 && p.pin == 300 && p.idle == 7200 && p.budget == 12 * gib / 10);
++        p = policy(true, nullptr, 4 * gib, 3 * gib, -1);  // 3 GB, no figure yet: the 384 MB floor
++        assert(p.on && p.budget == 384 * mib && p.idle == 7200);
++        p = policy(true, nullptr, 4 * gib, 4 * gib, 767);  // room under 768 MB: unused for 300 frames goes
++        assert(p.idle == 300 && p.pin == 300);
++        assert(policy(true, nullptr, 4 * gib, 4 * gib, 768).idle == 7200);
++        assert(!policy(true, "0", 4 * gib, 4 * gib, 100).on);
++        p = policy(true, "1", 4 * gib, 4 * gib, 100);  // the desktop rules on request
++        assert(p.on && p.budget == gib && p.pin == 3);
++        // with idle == pin everything past the pin goes, whatever the budget
++        assert((select(all, 120, 100, 1000, 3, 3) == std::vector<size_t>{1, 2}));
++    }
++    puts("texture_budget_test: ok");
++    return 0;
++}
+diff --git a/runtime/tools/validation_diagnostics_test.cpp b/runtime/tools/validation_diagnostics_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd27982dc6599911238d71a4be8187beeddef882
+--- /dev/null
++++ b/runtime/tools/validation_diagnostics_test.cpp
+@@ -0,0 +1,19 @@
++#include "gfx/vulkan/validation_diagnostics.h"
++#include <cassert>
++#include <string>
++#include <vector>
++int main() {
++    gfxvk::ValidationDiagnostics diagnostics;
++    std::vector<std::string> output;
++    auto normal = [&](std::string_view message) { output.emplace_back(message); };
++    for (unsigned i = 0; i < 80; ++i) diagnostics.record("warning " + std::to_string(i), normal);
++    diagnostics.record("SYNC-HAZARD-WRITE-AFTER-WRITE", normal);
++    auto retained = diagnostics.snapshot();
++    assert(retained.size() == 64);
++    assert(retained.front() == "warning 0" && retained.back() == "warning 63");
++    assert(output.size() == 81 && output.back() == "SYNC-HAZARD-WRITE-AFTER-WRITE");
++    gfxvk::ValidationDiagnostics longMessage;
++    longMessage.record(std::string(8192, 'x'), normal);
++    assert(output.back().size() == 8192);
++    assert(longMessage.snapshot().front().size() == 4096);
++}

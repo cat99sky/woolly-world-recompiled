@@ -1,6 +1,10 @@
 # Public tree is opt-in. Local inputs, generated C, builds and saves stay local.
 *
 !/.gitignore
+!/.gitattributes
+!/runtime-patches/
+!/runtime-patches/*.patch
+!/runtime-patches/README.md
 !/LICENSE
 !/README.md
 !/yww.py
