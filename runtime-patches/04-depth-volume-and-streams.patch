@@ -1,0 +1,1265 @@
+diff --git a/CREDITS.md b/CREDITS.md
+index 21ba3c0b711bd443ade8ddb3ae25e1b59af4bfa0..47f72416540456747b839d59aeaf80e64de549c2 100644
+--- a/CREDITS.md
++++ b/CREDITS.md
+@@ -7,7 +7,7 @@
+ ## YWW Vulkan updates
+ 
+ - [ZeldaWWHDRecomp v0.6.2](https://github.com/ZeldaWWHDRecomp/ZeldaWWHDRecomp/tree/0ba6a4bc62fd3ea931bd253b61f4296dc55ee391/runtime/src/gfx/vulkan) contributors, MPL-2.0. Imported interval_index.h, program_hash_cache.h, sampler_filtering.h, attachment_view_usage.h, validation_diagnostics.h and texture_budget.h with their tests (budget cases extracted from artistic_mips_test.cpp). Adapted the footprint checks and shader program write tracking to this renderer.
+-- [Cemu Latte](https://github.com/cemu-project/Cemu/tree/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte) provided the behavioral reference for mip and layer ranges, image reuse and sampler LOD.
++- [Cemu Latte](https://github.com/cemu-project/Cemu/tree/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte) provided the behavioral reference for mip and layer ranges, image reuse, sampler LOD and stream-out range forwarding. The Vulkan overlay path also uses the bundled LatteAddrLib for micro and macro tile addressing.
+ 
+ ## How this was made
+ 
+diff --git a/docs/yww-vulkan-regression.md b/docs/yww-vulkan-regression.md
+index 302b959783922904c6806baa7b686480321c0ad6..0f3ba1da07160ad39d21cf9afa6dcc0f33844b1a 100644
+--- a/docs/yww-vulkan-regression.md
++++ b/docs/yww-vulkan-regression.md
+@@ -15,7 +15,8 @@ export WWHD_VK_VALIDATION=1
+ export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+ ./wwhd --renderer-smoke
+ WWHD_VK_INVALIDATE_VERIFY=1 WWHD_VK_PROGRAM_HASH_VERIFY=1 WWHD_VK_SAMPLER_MEMO=1   WWHD_VK_TEXTURE_BUDGET=1 WWHD_VK_ATTACHMENT_VIEW_USAGE=1 ./wwhd --renderer-smoke
+-WWHD_VK_INVALIDATE_INDEX=0 WWHD_VK_PROGRAM_HASH_WATCH=0 WWHD_VK_TEXTURE_STAGING=buffer   WWHD_VK_ATTACHMENT_VIEW_USAGE=0 ./wwhd --renderer-smoke
++WWHD_VK_INVALIDATE_INDEX=0 WWHD_VK_PROGRAM_HASH_WATCH=0 WWHD_VK_TEXTURE_STAGING=buffer WWHD_VK_STREAM_ASYNC=0 WWHD_VK_ATTACHMENT_VIEW_USAGE=0 ./wwhd --renderer-smoke
++WWHD_NO_RENDER_THREAD=1 WWHD_VK_LAZY_DRAW_DONE=0 ./wwhd --renderer-smoke
+ WWHD_SMOKE_SWAPS=1 timeout 30 ./wwhd --renderer-smoke
+ ```
+ 
+@@ -24,10 +25,19 @@ Install Khronos validation layers for these commands. The isolated swap check ne
+ ## Changes and controls
+ 
+ - Guest views carry inclusive mip and array ranges. Four GPU samples must read red values 10, 50, 110 and 150. Checks also cover relocated mip storage, 2D to 1D reuse, sampler LOD, attachment usage and fallback sampling.
+-- A texture-only invalidation preserves a GPU producer. CPU plus texture invalidation (0x42) can replace a single-level render target. Partial merges currently cover matching raw 2D colour layouts, including linear/sRGB aliases and sub-texel writes. Partial depth, converted and volume updates keep the GPU copy. The smoke test checks neighbours, whole-image replacement and a 3x target.
++- Texture-only invalidation preserves a GPU producer. Combined CPU and texture invalidation (0x42) applies the announced bytes to an uncompressed, single-level render target. The merge uses the same LatteAddrLib addressing and format converters as the full upload. Depth and stencil have separate transfer regions. A 3D image uses Z offsets within layer zero. Only a split texel needs a readback of its native footprint.
++- The tests compare D16, D32F, packed D24/S8 and D32F/S8 array updates at 1x and 2x, linear/sRGB aliases, cross-slice volume writes, padded strides and packed colours. Micro-tiled and macro-tiled depth and thick volumes are compared against full guest decodes.
+ - The interval index batches new images, checks their exact guest ranges and resets on snapshot restore. WWHD_VK_INVALIDATE_INDEX=0 selects the full walk. WWHD_VK_PROGRAM_HASH_WATCH=0 hashes programs on the first lookup each frame. Verification switches add expensive reference checks.
+ - Texture copies use up to 16 MiB of the active submission's upload arena by default. WWHD_VK_TEXTURE_STAGING_MB changes this threshold. Larger transfers use dedicated buffers. WWHD_VK_TEXTURE_STAGING=buffer forces that path.
+ - WWHD_VK_TEXTURE_BUDGET=1 enables an optional sweep every 30 frames using one quarter of the largest local heap, or WWHD_VK_TEXTURE_BUDGET_MB if set. This is a soft target for reconstructible guest textures only. Recently used images are pinned for three frames. GPU-owned images are excluded. Allocation retirement follows submission fences.
+-- WWHD_VK_STATS=1 reports stream-out synchronous flush time in addition to shader and pipeline timings. Stream-out still synchronizes before CPU access. Scratch initialization skips redundant clears of copied regions.
++- WWHD_VK_STATS=1 reports exports, direct vertex ranges, writeback batches and actual fence waits. WWHD_VK_STREAM_ASYNC=0 restores immediate guest visibility. Inline rendering also publishes each export immediately.
++
++## Stream output lifetime
++
++The [Cemu range forwarding design](https://github.com/cemu-project/Cemu/blob/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte/Core/LatteStreamoutGPU.cpp#L138) is adapted to coherent Vulkan storage buffers. The renderer advances GX2 offsets at issue, submits the export with shader-to-vertex and shader-to-host dependencies and tracks up to three producers on the single graphics queue. An aligned, fully covered vertex range binds the same buffer. Its storage stays live until the consuming submission retires. At most four idle buffers of up to 16 MiB each are retained.
++
++Partial or ambiguous ranges, overlapping CPU consumers, DrawDone, snapshot drains, swap, fences and worker batch completion publish pending results in order. The newest producer fence covers the earlier ones. An explicit CPU overwrite preserves the announced subrange. Guest code must still synchronize before reading GPU results. Unsupported vertex stores and indexed stream-out retain their previous behavior.
++
++The smoke test uses a real vertex shader with storage writes and a 62,424-byte output at 24-byte stride. On a device supporting vertex stores, 25 synthetic exports produce 17 writeback batches and 12 direct range lookups (six actual draws and six subrange probes) in async mode, or 25 batches and no direct lookups in synchronous mode. Both paths check rendered pixels and guest bytes. The actual wait count depends on scheduling. These tests do not measure title frame rate.
+ 
+ For hardware acceptance compare cold and warm map, 1-1 knitting and 1-4 door sequences at 1x, 2x and 3x. Record the runtime revision, device and driver, P95/P99 frame times, frames over 33.3 ms, memory peaks and actual presentations. Repeat separately for the optional co-op build.
+diff --git a/runtime/src/gfx/vulkan/api.h b/runtime/src/gfx/vulkan/api.h
+index 48cdf5b07e1c94dc67bca44861b64f659802bbf5..eca8bb8365183cf715dd5dc6bbcabb2796611cf3 100644
+--- a/runtime/src/gfx/vulkan/api.h
++++ b/runtime/src/gfx/vulkan/api.h
+@@ -20,6 +20,11 @@ uint64_t frames_completed();
+ void with_autorelease_pool(void (*fn)());
+ void set_tv_format(uint32_t gx2Format, bool tv);
+ void invalidate(uint32_t flags, uint32_t addr, uint32_t size);
++// A render worker batch may forward stream exports to later vertex draws.
++// Inline calls keep immediate visibility. Never return a fence with pending writes.
++void stream_batch(bool enabled);
++void finish_stream_output();
++void resolve_stream_range(uint32_t address,uint64_t size,bool cpuOverwrite=false);
+ void flush();                    // drain: submit and wait (readbacks, tools)
+ void flush_async();              // GX2Flush: submit without waiting
+ void wait_idle();
+diff --git a/runtime/src/gfx/vulkan/backend.cpp b/runtime/src/gfx/vulkan/backend.cpp
+index 50fb04c575a4db61a767e4d6fce304416facf6ff..fddf1c6cc06a460108be71fd08367d11766def43 100644
+--- a/runtime/src/gfx/vulkan/backend.cpp
++++ b/runtime/src/gfx/vulkan/backend.cpp
+@@ -721,6 +721,11 @@ void transition_image(Surface *s, VkImageLayout layout,
+ static void cleanup_submission(Renderer::Submission& slot) {
+   // The submit fence has completed; slices can now be overwritten safely.
+   for (auto& block : slot.uploadBlocks) block.used = 0;
++  for (auto b : slot.streamReturns) {
++    if (R.idleStreams.size() < R.submissions.size() && b.size <= (16u << 20)) R.idleStreams.push_back(b);
++    else slot.garbageBuffers.push_back(b);
++  }
++  slot.streamReturns.clear();
+   for (auto b : slot.garbageBuffers) {
+     if (b.mapped)
+       vkUnmapMemory(R.device, b.memory);
+@@ -1508,9 +1513,12 @@ void swap() {
+           (unsigned long long)ss.diskHits,(unsigned long long)ss.spirvReuseHits,(unsigned long long)ss.spirvCompiles,ss.spirvCompileNs/1e6,
+           ss.decompileNs/1e6,(unsigned long long)ss.diskLoads,ss.diskLoadNs/1e6,
+           (unsigned long long)ss.diskSaves,ss.diskSaveNs/1e6,ss.diskSavedBytes/double(1<<20),ss.diskSnapshotNs/1e6);
+-      if (R.streamWaits)
+-        LOG("[vulkan stream-out] %llu submissions, %.2f MiB, %.2f ms total synchronous flush",
+-            (unsigned long long)R.streamWaits, R.streamBytes/1048576.0, R.streamWaitNs/1e6);
++      if (R.streamSubmissions)
++        LOG("[vulkan stream-out] %llu submissions %.2f MiB, %llu direct vertex binds %.2f MiB, "
++            "%llu writeback batches, %llu fence waits %.2f ms",
++            (unsigned long long)R.streamSubmissions, R.streamBytes/1048576.0,
++            (unsigned long long)R.streamDirect, R.streamDirectBytes/1048576.0,
++            (unsigned long long)R.streamResolves, (unsigned long long)R.streamWaits, R.streamWaitNs/1e6);
+       LOG("[vulkan pipelines] creates %llu total %.1f ms",
+           (unsigned long long)R.pipelineCreates,R.pipelineCreateNs/1e6);
+       {
+@@ -2194,6 +2202,8 @@ void init() {
+ #endif
+ void save_renderer_caches() {
+   // Called during orderly shutdown under the renderer execution lock.
++  finish_stream_output();
++  flush();  // collect buffers held by the final vertex consumers before releasing the pool
+   reset_feedback_images();
+   wait_idle();
+   destroy_gpu_timestamp_queries();
+diff --git a/runtime/src/gfx/vulkan/backend.h b/runtime/src/gfx/vulkan/backend.h
+index 1bfcb86e14631a92b5bfe006b65226524d9c4092..d7b2e82ca0e84eb930ea80dea72fe1787b1937de 100644
+--- a/runtime/src/gfx/vulkan/backend.h
++++ b/runtime/src/gfx/vulkan/backend.h
+@@ -123,6 +123,8 @@ struct Renderer {
+  std::array<uint64_t,7> vertexHistoryDistances{};
+  uint64_t vertexDeclaredBytes=0,vertexCopiedBytes=0;
+  uint64_t vertexReuseChecks=0,vertexReuseHits=0,vertexReuseBytes=0,vertexReuseCompareNs=0;
++ uint64_t streamSubmissions=0,streamDirect=0,streamDirectBytes=0,streamResolves=0;
++ std::vector<Buffer> idleStreams;
+  Buffer streamScratch{};
+  std::unordered_map<uint32_t, Surface> zeroTextures;
+  std::vector<Buffer> garbageBuffers;
+@@ -145,6 +147,7 @@ struct Renderer {
+   bool pending=false;
+   uint64_t serial=0; // Submission order on the single graphics queue.
+   std::vector<UploadBlock> uploadBlocks;
++  std::vector<Buffer> streamReturns;
+   std::vector<Buffer> garbageBuffers;
+   std::vector<RetiredImage> garbageImages;
+   std::vector<bufcache::Region> garbageCacheRegions;
+@@ -204,6 +207,10 @@ Surface* surface_from_color_buffer(uint32_t,uint32_t* firstSlice=nullptr,uint32_
+ Surface* surface_from_depth_buffer(uint32_t,uint32_t* firstSlice=nullptr,uint32_t* numSlices=nullptr);
+ Surface* sampled_texture(const uint32_t*,bool);
+ Surface& zero_texture(uint32_t dim, bool integer, bool depth);
++bool stream_vertex(uint32_t address,uint32_t size,UploadSlice& out);
++void smoke_stream_submit(Buffer storage,uint32_t address);
++bool stream_output_pending();
++bool async_stream_enabled();
+ Buffer stream_scratch(VkDeviceSize bytes);
+ bool null_sampled_images_enabled();
+ void upload_surface(Surface*);
+diff --git a/runtime/src/gfx/vulkan/draw.cpp b/runtime/src/gfx/vulkan/draw.cpp
+index 337af68226e23037b4cca4a57ca1dc7f9369a7bc..596bbd8c64b22acd3d963ceff5883e3e5394dfc5 100644
+--- a/runtime/src/gfx/vulkan/draw.cpp
++++ b/runtime/src/gfx/vulkan/draw.cpp
+@@ -1566,7 +1566,7 @@ struct StreamOutCapture {
+   std::array<Span, LATTE_NUM_STREAMOUT_BUFFER> slots{};
+   Buffer storage{};
+   uint32_t verticesPerInstance = 0;
+-  // Storage is borrowed from the renderer until synchronous writeback.
++  // Mapped coherent storage. The producer and direct vertex consumers own separate fences.
+ };
+ 
+ // Slots are laid out in ascending order. Keep the unwritten guest channels,
+@@ -1706,6 +1706,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
+     if (m.uniformBuffersBindingPoint[i] >= 0) {
+       uint32_t addr = r[block + i * 7];
+       uint32_t size = std::min<uint32_t>(r[block + i * 7 + 1] + 1, 0x10000);
++      if (addr && stream_output_pending()) resolve_stream_range(addr, size);
+       uniform(m.uniformBuffersBindingPoint[i], addr ? mem::ptr(addr) : nullptr,
+               size, size_t(i), addr);
+       if (drawId && sh->vertex)
+@@ -1868,6 +1869,43 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
+   remember_descriptors(last, layout, out.set, writes.data(), writeCount);
+   return out;
+ }
++// Cemu's stream-out range forwarding, adapted to our coherent SSBO exports.
++// One fewer producer than submission slots bounds outstanding guest writes.
++// The single graphics queue orders all producers before the last fence.
++struct PendingExport {
++  StreamOutCapture capture;
++  Buffer allocation;
++  size_t submission;
++  uint64_t serial;
++  uint32_t vs;
++  bool trace, bound;
++};
++std::array<PendingExport, 3> pendingExports{};
++size_t exportCount = 0;
++bool streamBatch = false;
++
++bool overlaps(const StreamOutCapture::Span& span, uint32_t addr, uint64_t end) {
++  return span.bytes && span.guest < end && addr < uint64_t(span.guest) + span.bytes;
++}
++
++void submit_exports(const StreamOutCapture& capture, uint32_t vs, bool trace) {
++  VkMemoryBarrier visible{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
++  visible.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++  visible.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
++  vkCmdPipelineBarrier(command_buffer(), VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
++                       VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
++                       0, 1, &visible, 0, nullptr, 0, nullptr);
++  const auto slot = R.activeSubmission;
++  const auto allocation = R.streamScratch;
++  R.streamScratch = {};
++  flush_async();
++  pendingExports[exportCount++] = {capture, allocation, slot, R.submissions[slot].serial, vs, trace, false};
++  ++R.streamSubmissions;
++  R.streamBytes += capture.storage.size;
++  if (!streamBatch || !async_stream_enabled() || exportCount == pendingExports.size())
++    finish_stream_output();
++}
++
+ // Cemu's SSBO exports index by vertex and instance. For a non-indexed draw
+ // this gives each invocation its own record, regardless of raster culling.
+ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t firstVertex,
+@@ -1928,8 +1966,10 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
+   auto& p = pipeline(r, vs, nullptr, fs, primitive_topology(prim), colors, nullptr);
+   if (!p.pipeline) return "pipeline";
+   end_encoder();
++  // Seed only after earlier writers of the destination have published.
++  for (const auto& span : capture.slots)
++    if (span.bytes) resolve_stream_range(span.guest, span.bytes);
+   capture.storage = stream_scratch(storageSize);
+-  auto* output = static_cast<uint8_t*>(capture.storage.mapped);
+   seed_stream_output(capture);
+ 
+   auto stage = bind_stage(r, vs, p.sets[0], p.dynamicUniforms, 1, 1, colors, nullptr, nullptr, drawId, &capture);
+@@ -1945,7 +1985,9 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
+                                     ? instances - 1 : firstVertex + count - 1};
+     const uint32_t copied = trim.supported
+         ? vertex_prefix_size(r[base + 1] + 1, trim.stride, trim.attributeEnd, extent) : r[base + 1] + 1;
+-    auto slice = snapshot(mem::ptr(r[base]), copied, 4);
++    UploadSlice slice;
++    if (!stream_vertex(r[base], copied, slice))
++      slice = snapshot(mem::ptr(r[base]), copied, 4);
+     vkCmdBindVertexBuffers(cmd, group.attributeBufferIndex, 1, &slice.buffer, &slice.offset);
+   }
+ 
+@@ -1959,40 +2001,11 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
+   vkCmdSetScissor(cmd, 0, 1, &scissor);
+   vkCmdDraw(cmd, count, instances, firstVertex, 0);
+   vkCmdEndRendering(cmd);
+-  VkMemoryBarrier readback{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+-  readback.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+-  readback.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+-  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+-                       1, &readback, 0, nullptr, 0, nullptr);
+-  // The guest may read these exports immediately. Keep the host barrier
+-  // until guest readers can participate in a deferred readback protocol.
+-  static const bool traceWait = getenv("WWHD_VK_STATS") != nullptr;
+-  const auto started = traceWait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+-  flush();
+-  if (traceWait) {
+-    ++R.streamWaits;
+-    R.streamBytes += storageSize;
+-    R.streamWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+-        std::chrono::steady_clock::now() - started).count();
+-  }
+-
+-  static unsigned reports = 0;
+-  for (uint32_t slot = 0; slot < capture.slots.size(); ++slot) {
+-    const auto& span = capture.slots[slot];
+-    if (!span.bytes) continue;
+-    auto* guest = mem::ptr(span.guest);
+-    const bool report = reports < 16 || drawId;
+-    const bool changed = report && memcmp(guest, output + span.storageOffset, span.bytes) != 0;
+-    memcpy(guest, output + span.storageOffset, span.bytes);
+-    buffer_cache_guest_invalidate(5, span.guest, span.bytes);
+-    const_cast<uint32_t*>(regs)[mmVGT_STRMOUT_BUFFER_OFFSET_0 + slot * 4] += span.bytes;
+-    if (report) {
+-      if (reports < 16) ++reports;
+-      LOG("[vk] stream-out writeback frame=%llu addr=%08X bytes=%u vs=%08X slot=%u changed=%u",
+-          static_cast<unsigned long long>(R.frame + 1), span.guest, span.bytes,
+-          regs[mmSQ_PGM_START_VS], slot, unsigned(changed));
+-    }
+-  }
++  submit_exports(capture, regs[mmSQ_PGM_START_VS], drawId != 0);
++  // GX2 observes advancement when the draw is issued, not on CPU writeback.
++  for (size_t slot = 0; slot < capture.slots.size(); ++slot)
++    if (capture.slots[slot].bytes)
++      const_cast<uint32_t*>(regs)[mmVGT_STRMOUT_BUFFER_OFFSET_0 + slot * 4] += capture.slots[slot].bytes;
+   return nullptr;
+ }
+ 
+@@ -2054,8 +2067,127 @@ void trace_stream_out_vertex(uint64_t frame, uint64_t sequence, uint64_t drawId,
+       newest->stride, newest->vs, newest->mask, (unsigned long long)(hi - lo));
+ }
+ } // namespace
+-// The renderer serializes draws and flushes before reading guest exports.
+-// Reuse only that completed storage, and expose only the active descriptor range.
++bool stream_output_pending() { return exportCount != 0; }
++bool async_stream_enabled() {
++  static const bool enabled = [] {
++    const auto* e = getenv("WWHD_VK_STREAM_ASYNC");
++    return !getenv("WWHD_NO_RENDER_THREAD") && (!e || strcmp(e, "0") != 0);
++  }();
++  return enabled;
++}
++void stream_batch(bool enabled) {
++  if (!enabled) finish_stream_output();
++  streamBatch = enabled;
++}
++static void publish_exports(uint64_t preserveBegin, uint64_t preserveEnd) {
++  if (!exportCount) return;
++  const auto& newest = pendingExports[exportCount - 1];
++  const auto& slot = R.submissions[newest.submission];
++  // A reused slot already retired this serial. Do not wait for unrelated
++  // submissions or end the current render pass to read an earlier producer.
++  if (slot.pending && slot.serial == newest.serial) {
++    const auto status = vkGetFenceStatus(R.device, slot.fence);
++    if (status == VK_NOT_READY) {
++      const auto started = std::chrono::steady_clock::now();
++      vk_check(vkWaitForFences(R.device, 1, &slot.fence, VK_TRUE, UINT64_MAX), "stream export fence");
++      R.streamWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
++          std::chrono::steady_clock::now() - started).count();
++      ++R.streamWaits;
++    } else vk_check(status, "stream export fence status");
++  }
++  ++R.streamResolves;
++  static unsigned reports = 0;
++  for (size_t i = 0; i < exportCount; ++i) {
++    auto& pending = pendingExports[i];
++    const auto* output = static_cast<const uint8_t*>(pending.capture.storage.mapped);
++    for (size_t j = 0; j < pending.capture.slots.size(); ++j) {
++      const auto& span = pending.capture.slots[j];
++      if (!span.bytes) continue;
++      auto* guest = mem::ptr(span.guest);
++      const bool report = reports < 16 || pending.trace;
++      const bool changed = report && memcmp(guest, output + span.storageOffset, span.bytes) != 0;
++      const auto* source = output + span.storageOffset;
++      // An explicit CPU flush can arrive while a producer is in flight.
++      // Keep exactly the announced bytes, including an interior overwrite.
++      const auto lo = std::max<uint64_t>(span.guest, preserveBegin);
++      const auto hi = std::min<uint64_t>(uint64_t(span.guest) + span.bytes, preserveEnd);
++      if (lo < hi) {
++        const size_t suffix = hi - span.guest;
++        memcpy(guest, source, lo - span.guest);
++        memcpy(guest + suffix, source + suffix, span.bytes - suffix);
++      } else {
++        memcpy(guest, source, span.bytes);
++      }
++      invalidate(7, span.guest, span.bytes); // vertex, texture and uniform consumers
++      if (report) {
++        if (reports < 16) ++reports;
++        LOG("[vk] stream-out writeback frame=%llu addr=%08X bytes=%u vs=%08X slot=%u changed=%u",
++            static_cast<unsigned long long>(R.frame + 1), span.guest, span.bytes,
++            pending.vs, unsigned(j), unsigned(changed));
++      }
++    }
++    if (pending.bound) {
++      // A producer fence alone cannot retire a buffer read in a later draw.
++      // If already submitted, the next ordered submission is conservative.
++      if (R.recording) R.submissions[R.activeSubmission].streamReturns.push_back(pending.allocation);
++      else defer_buffer(pending.allocation);
++    } else if (R.idleStreams.size() < R.submissions.size() && pending.allocation.size <= (16u << 20))
++      R.idleStreams.push_back(pending.allocation);
++    else defer_buffer(pending.allocation);
++    pending = {};
++  }
++  exportCount = 0;
++}
++
++void finish_stream_output() { publish_exports(0, 0); }
++
++void resolve_stream_range(uint32_t address, uint64_t size, bool cpuOverwrite) {
++  if (!exportCount || !size) return;
++  const uint64_t end = uint64_t(address) + size;
++  if (end > 0x100000000ull) return finish_stream_output();
++  for (size_t i = 0; i < exportCount; ++i)
++    for (auto& span : pendingExports[i].capture.slots)
++      if (overlaps(span, address, end)) return publish_exports(address, cpuOverwrite ? end : 0);
++}
++
++bool stream_vertex(uint32_t address, uint32_t size, UploadSlice& out) {
++  if (!exportCount || !size) return false;
++  const uint64_t end = uint64_t(address) + size;
++  if (end > 0x100000000ull) {
++    finish_stream_output();
++    return false;
++  }
++  PendingExport* match = nullptr;
++  VkDeviceSize offset = 0;
++  for (size_t i = 0; i < exportCount; ++i) {
++    auto& p = pendingExports[i];
++    for (const auto& span : p.capture.slots) {
++      if (!overlaps(span, address, end)) continue;
++      // A partial match, misalignment or two intersecting outputs need the
++      // ordered guest copy. A single fully covered prefix binds directly.
++      if (match || address < span.guest || end > uint64_t(span.guest) + span.bytes ||
++          ((address - span.guest) & 3)) {
++        finish_stream_output();
++        return false;
++      }
++      offset = VkDeviceSize(span.storageOffset) + (address - span.guest);
++      match = &p;
++    }
++  }
++  if (!match) return false;
++  out = {match->allocation.buffer, offset, size, nullptr};
++  match->bound = true;
++  ++R.streamDirect;
++  R.streamDirectBytes += size;
++  return true;
++}
++
++void smoke_stream_submit(Buffer storage, uint32_t address) {
++  StreamOutCapture capture;
++  capture.storage = storage;
++  capture.slots[0] = {address, uint32_t(storage.size), 0, 0};
++  submit_exports(capture, 0, false);
++}
+ void stream_seed_smoke_test() {
+   const auto guest = mem::host_alloc(64, 256);
+   memset(mem::ptr(guest), 0x5a, 64);
+@@ -2083,8 +2215,12 @@ void sampler_smoke_test() {
+ 
+ Buffer stream_scratch(VkDeviceSize bytes) {
+   auto& scratch = R.streamScratch;
++  if (!scratch.buffer && !R.idleStreams.empty()) {
++    scratch = R.idleStreams.back();
++    R.idleStreams.pop_back();
++  }
+   if (scratch.size < bytes) {
+-    auto next = create_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
++    auto next = create_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+         VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+     if (scratch.buffer) defer_buffer(scratch);
+@@ -2129,7 +2265,10 @@ Surface& zero_texture(uint32_t dim, bool integer, bool depth) {
+ }
+ 
+ void reset_feedback_images() {
++  finish_stream_output();
+   reset_feedback_scratch();
++  for (auto b : R.idleStreams) defer_buffer(b);
++  R.idleStreams.clear();
+   if (R.streamScratch.buffer) defer_buffer(R.streamScratch);
+   R.streamScratch = {};
+   for (auto& [_, s] : R.zeroTextures) destroy_surface_image(&s);
+@@ -2178,6 +2317,14 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
+       LOG("[vk] frame=%llu draw=%llu skipped=%s cb0=%08X", frame, drawId,
+           reason, r[mmCB_COLOR0_BASE]);
+   };
++  if (exportCount) {
++    // The fetch shader may use our compact descriptor (up to 64 entries).
++    auto before = R.streamResolves;
++    resolve_stream_range(r[mmSQ_PGM_START_FS] << 8, 4096);
++    for (auto start : {mmSQ_PGM_START_VS, mmSQ_PGM_START_PS})
++      resolve_stream_range(r[start] << 8, uint64_t(r[start+1]) << 3);
++    if (before != R.streamResolves) vk::reset_shader_memoization();
++  }
+   if (!count || !instances || ((prim == 0x13 || prim == 0x14) && count < 4))
+     return skipped("count");
+   bool streamOutWritten = false;
+@@ -2281,6 +2428,8 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
+   // that original path instead of replacing it with linear host addressing.
+   const uint64_t guestReads = prim == 0x12 ? std::max(count, 1u) : count;
+   const uint64_t guestBytes = guestReads * (indexType == 4 ? 2 : 4);
++  if (indexAddr && exportCount)
++    resolve_stream_range(indexAddr, guestReads * ((indexType == 0 || indexType == 4) ? 2 : 4));
+   const bool guestWrap = indexAddr && (indexType == 4 || indexType == 9) &&
+       uint64_t(indexAddr) + guestBytes > 0x100000000ull;
+   VkPrimitiveTopology topology;
+@@ -2782,13 +2931,15 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
+                               uint64_t(addr) + first, uint64_t(addr) + last, bounded);
+     }
+     UploadSlice b;
+-    const bool cached = buffer_cache_enabled() && cached_guest_range(addr, copied, rprof::kUpVertex, b);
++    const bool forwarded = stream_vertex(addr, copied, b);
++    const bool cached = !forwarded && buffer_cache_enabled() &&
++                        cached_guest_range(addr, copied, rprof::kUpVertex, b);
+     if (trace)
+       LOG("[vk] frame=%llu draw=%llu vertex slot=%u addr=%08X declared=%u prefix=%u "
+           "stride=%u rate=%d source=%s", frame, drawId, unsigned(g.attributeBufferIndex),
+           addr, size, copied, stride, rate ? int(*rate) : -1,
+-          cached ? "buffer-cache" : (copyWindow ? "window" : "snapshot"));
+-    if (!cached)
++          forwarded ? "stream-out" : cached ? "buffer-cache" : (copyWindow ? "window" : "snapshot"));
++    if (!cached && !forwarded)
+       b = copyWindow
+         ? vertex_window_snapshot(g.attributeBufferIndex,addr,copied,
+                                  uint32_t(windowBegin),uint32_t(windowEnd-windowBegin))
+diff --git a/runtime/src/gfx/vulkan/shaders.cpp b/runtime/src/gfx/vulkan/shaders.cpp
+index 6da306b5a832ebd3ada6f55cb3eb3b23d1d0c1f4..8689cb84ea8222cb545020e05fbe2f043b1c4972 100644
+--- a/runtime/src/gfx/vulkan/shaders.cpp
++++ b/runtime/src/gfx/vulkan/shaders.cpp
+@@ -2,6 +2,7 @@
+ #include "runtime.h"
+ #include "write_watch.h"
+ #include "program_hash_cache.h"
++#include "api.h"
+ #include "shaders.h"
+ #include "mods/cemu_pack.h"
+ #include "mods/shader_interface.h"
+@@ -1046,8 +1047,10 @@ void pack_uniforms_into(const uint32_t* regs, const Shader& shader,
+         for (const auto& group : shader.dec->list_remappedUniformEntries_bufferGroups) {
+             uint32_t address = regs[blockBase + group.kcacheBankIdOffset / 4];
+             if (!address) continue;
+-            for (const auto& entry : group.entries)
++            for (const auto& entry : group.entries) {
++                resolve_stream_range(address + entry.indexOffset, 16);
+                 copy(offsets.offset_remapped + entry.mappedIndexOffset, ppc_ptr(address + entry.indexOffset), 16);
++            }
+         }
+     }
+     if (offsets.offset_uniformRegister >= 0)
+diff --git a/runtime/src/gfx/vulkan/smoke.cpp b/runtime/src/gfx/vulkan/smoke.cpp
+index f5490946a86a7da0a71ff57f9997f87b7e172d0c..d378004fed7c44100eec1ef8a64bc756f08a604d 100644
+--- a/runtime/src/gfx/vulkan/smoke.cpp
++++ b/runtime/src/gfx/vulkan/smoke.cpp
+@@ -71,11 +71,11 @@ struct Image {
+  }
+  ~Image(){destroy_surface_image(&s);}
+ };
+-std::vector<uint8_t> read_image(Surface& s,VkImageAspectFlags aspect,uint32_t bytes,uint32_t mip=0,uint32_t layer=0) {
++std::vector<uint8_t> read_image(Surface& s,VkImageAspectFlags aspect,uint32_t bytes,uint32_t mip=0,uint32_t layer=0,uint32_t z=0) {
+  uint32_t w=std::max(1u,s.extent.width>>mip),h=std::max(1u,s.extent.height>>mip);
+  Buffer b=create_readback_buffer(size_t(w)*h*bytes);
+  transition_image(&s,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+- VkBufferImageCopy copy{};copy.imageSubresource={aspect,mip,layer,1};copy.imageExtent={w,h,1};
++ VkBufferImageCopy copy{};copy.imageSubresource={aspect,mip,layer,1};copy.imageOffset.z=int32_t(z);copy.imageExtent={w,h,1};
+  auto cmd=command_buffer();vkCmdCopyImageToBuffer(cmd,s.image,s.layout,b.buffer,1,&copy);
+  VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.buffer=b.buffer;barrier.size=VK_WHOLE_SIZE;
+  vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);
+@@ -246,6 +246,149 @@ void asynchronous_submission_check() {
+  defer_buffer(out);flush();
+  fprintf(stderr,"[renderer smoke] ten async submissions, immutable snapshots, slot wrap and deferred retirement passed\n");
+ }
++// Compare a GPU clear plus a partial flush with a full guest decode through
++// the original Latte address library. No expected offsets from the merge code.
++void tiled_overlay_check() {
++ for(uint32_t mode:{2u,4u,3u,13u}) {
++    const bool volume=mode==3 || mode==13;
++    SurfaceDesc d{};
++    constexpr unsigned capacity=256*1024;
++    d.addr=mem::host_alloc(capacity,4096);
++    d.width=d.pitch=64;d.height=64;d.slices=volume?4:2;d.dim=volume?2:5;
++    d.tileMode=mode;d.swizzle=mode>=4?0x300:0;
++    d.format=volume?0x1a:0x11;d.isDepth=!volume;
++    auto* dst=find_or_create_surface(d,true);
++    const float white[4]={1,1,1,1};
++    if(volume)clear_image(*dst,white);
++    else {
++        transition_image(dst,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
++        VkClearDepthStencilValue initial{1.0f,255};
++        VkImageSubresourceRange range{dst->aspect,0,1,0,d.slices};
++        vkCmdClearDepthStencilImage(command_buffer(),dst->image,dst->layout,&initial,1,&range);
++        mark_gpu_written(dst);
++    }
++    memset(mem::ptr(d.addr),0xff,capacity);
++    // A non-aligned interval straddling a tile boundary.
++    for(unsigned i=0;i<537;++i)mem::ptr(d.addr)[16377+i]=uint8_t(i*29);
++    invalidate(0x42,d.addr+16377,537);
++    const auto data=d.addr;
++    d.addr=mem::host_alloc(capacity,4096);
++    memcpy(mem::ptr(d.addr),mem::ptr(data),capacity);
++    auto* ref=find_or_create_surface(d,false);
++    upload_surface(ref);
++    for(unsigned z=0;z<d.slices;++z) {
++        if(volume) {
++            require(read_image(*ref,VK_IMAGE_ASPECT_COLOR_BIT,4,0,0,z)==
++                    read_image(*dst,VK_IMAGE_ASPECT_COLOR_BIT,4,0,0,z),"tiled volume differs from full decode");
++        } else {
++            for(auto aspect:{VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_ASPECT_STENCIL_BIT}) {
++                const auto bytes=aspect==VK_IMAGE_ASPECT_STENCIL_BIT?1:4;
++                require(read_image(*ref,aspect,bytes,0,z)==read_image(*dst,aspect,bytes,0,z),
++                        "tiled depth/stencil differs from full decode");
++            }
++        }
++    }
++ }
++ fprintf(stderr,"[renderer smoke] micro/macro tiled depth and thick volumes match full decode\n");
++}
++void cpu_overlay_check() {
++ // A two-layer target. Exercise byte writes, full depth-only and stencil-only
++ // updates at 1x and 2x. The other layer and every other texel must survive.
++ for(unsigned scale:{1u,2u})for(uint32_t format:{0x05u,0x0eu,0x11u,0x1cu}) {
++    set_res_scale(scale);latch_res_scale();
++    SurfaceDesc d{};
++    d.addr=mem::host_alloc(65536,4096);d.dim=5;d.width=d.pitch=64;d.height=36;
++    d.format=format;d.isDepth=true;d.slices=2;
++    auto* s=find_or_create_surface(d,true);
++    require(s->extent.width==scale*d.width,"depth overlay scale");
++    transition_image(s,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
++    VkClearDepthStencilValue init{1.0f,0x51};
++    VkImageSubresourceRange range{s->aspect,0,1,0,2};
++    vkCmdClearDepthStencilImage(command_buffer(),s->image,s->layout,&init,1,&range);
++    mark_gpu_written(s);
++    const auto b=s->fmt.bytesPerBlock;
++    const auto base=d.addr+(d.width*d.height+7)*b;
++    memset(mem::ptr(d.addr),0,65536);
++    if(s->fmt.stencil) {
++        const auto stencil=base+(format==0x11?3:4);
++        *mem::ptr(stencil)=0x67;
++        invalidate(0x42,stencil,1);
++        float previous=0;
++        auto values=read_image(*s,VK_IMAGE_ASPECT_DEPTH_BIT,4,0,1);
++        memcpy(&previous,&values[7*scale*4],4);
++        require(previous==1,"stencil write replaced GPU depth");
++    }
++    // D16 and D24 lose their low byte only. D32 goes from 1.0 to 0.5.
++    const auto byte=base+((format==0x0e||format==0x1c)?2:0);
++    invalidate(0x42,byte,1);
++    const auto full=base+b;
++    invalidate(0x42,full,format==0x05?2:format==0x11?3:4);
++    for(unsigned layer=0;layer<2;++layer) {
++        auto values=read_image(*s,VK_IMAGE_ASPECT_DEPTH_BIT,format==5?2:4,0,layer);
++        std::vector<uint8_t> stencil;
++        if(s->fmt.stencil)stencil=read_image(*s,VK_IMAGE_ASPECT_STENCIL_BIT,1,0,layer);
++        for(uint32_t y=0;y<s->extent.height;++y)for(uint32_t x=0;x<s->extent.width;++x) {
++            bool changed=layer && y<scale && x/scale==7;
++            bool cleared=layer && y<scale && x/scale==8;
++            const auto i=y*s->extent.width+x;
++            if(format==5) {
++                uint16_t depth;memcpy(&depth,&values[2*i],2);
++                require(depth==(cleared?0:changed?0xff00:0xffff),"D16 partial update corrupted guest depth");
++            } else {
++                float depth;memcpy(&depth,&values[4*i],4);
++                float modified=format==0x11?float(0xffff00)/16777215.0f:0.5f;
++                require(depth==(cleared?0.0f:changed?modified:1.0f),"depth aspect or layer overwritten");
++            }
++            if(s->fmt.stencil)require(stencil[i]==(changed?0x67:0x51),"stencil aspect or layer overwritten");
++        }
++    }
++ }
++ set_res_scale(1);latch_res_scale();
++ fprintf(stderr,"[renderer smoke] D16/D32/D24S8/D32S8 byte, aspect, scale and layer isolation passed\n");
++ SurfaceDesc d{};
++ d.addr=mem::host_alloc(65536,4096);d.width=d.pitch=d.height=8;d.slices=4;d.dim=2;d.format=0x1a;
++ auto* s=find_or_create_surface(d,true);
++ const float green[4]={0,1,0,1};
++ clear_image(*s,green);
++ memset(mem::ptr(d.addr),73,65536);
++ // Span crosses the end of slice 1 and includes one channel of slice 2.
++ invalidate(0x42,d.addr+508,5);
++ for(unsigned z=0;z<4;++z) {
++    auto bytes=read_image(*s,VK_IMAGE_ASPECT_COLOR_BIT,4,0,0,z);
++    for(unsigned i=0;i<bytes.size();++i) {
++        const unsigned off=z*256+i;
++        require(bytes[i]==(off>=508 && off<513?73:(i%2?255:0)),"volume partial update damaged another slice");
++    }
++ }
++ d.addr=mem::host_alloc(65536,4096);
++ d.pitch=64;
++ auto* pitched=find_or_create_surface(d,true);
++ clear_image(*pitched,green);
++ const uint32_t last=d.addr+((3*d.height+7)*d.pitch+7)*4;
++ memset(mem::ptr(last),19,4);
++ invalidate(0x42,last,4);
++ auto pixels=read_image(*pitched,VK_IMAGE_ASPECT_COLOR_BIT,4,0,0,3);
++ require(pixels[252]==19 && pixels[251]==255,"last padded volume slice not invalidated");
++ // A partial write to a packed volume must round-trip the other byte
++ // through the matching guest converter, even when its host format is RGBA8.
++ for(unsigned fmt:{0x08u,0x0au,0x0bu,0x0cu}) {
++    d.addr=mem::host_alloc(65536,4096);d.pitch=8;d.format=fmt;
++    auto* packed=find_or_create_surface(d,true);
++    const float white[4]={1,1,1,1};
++    clear_image(*packed,white);
++    const auto pos=d.addr+2*8*8*2+4;
++    memset(mem::ptr(d.addr),0,65536);
++    *mem::ptr(pos)=0x47;
++    invalidate(0x42,pos,1);
++    const uint8_t guest[]={0x47,0xff};
++    uint8_t expected[4]{};
++    convert_row(packed->fmt.convert,guest,expected,1);
++    auto actual=read_image(*packed,VK_IMAGE_ASPECT_COLOR_BIT,4,0,0,2);
++    require(!memcmp(&actual[8],expected,4) && actual[7]==255 && actual[12]==255,
++            "packed volume channel preservation");
++ }
++ fprintf(stderr,"[renderer smoke] cross-slice volume update and partial channel preservation passed\n");
++}
+ // Scaled depth copies without blits (surfaces.cpp draw_depth_copy). Vulkan makes blits of depth/stencil
+ // formats optional and Adreno drivers report none for some, so resizing a depth target (a resolution or
+ // aspect-ratio change) threw there and aborted the game. The draws are forced here on any device and
+@@ -398,7 +541,7 @@ void volume_target_check() {
+  fprintf(stderr,"[renderer smoke] volume render target slice, clear isolation and 3D sampling passed\n");
+ }
+ // Exercise texture selection through the actual fragment shader, not just view handles.
+-uint8_t triangle(Surface& s,Surface* tex=nullptr,const uint32_t* words=nullptr) {
++uint8_t triangle(Surface& s,Surface* tex=nullptr,const uint32_t* words=nullptr,const UploadSlice* input=nullptr) {
+  struct Resources {
+   VkShaderModule vs=VK_NULL_HANDLE,ps=VK_NULL_HANDLE;VkPipelineLayout layout=VK_NULL_HANDLE;VkPipeline pipeline=VK_NULL_HANDLE;
+   VkDescriptorSetLayout dsl{}; VkSampler sampler{};
+@@ -408,7 +551,8 @@ uint8_t triangle(Surface& s,Surface* tex=nullptr,const uint32_t* words=nullptr)
+   std::string error;auto words=vk::compile_glsl(glsl,vertex,&error);if(words.empty())throw std::runtime_error("smoke GLSL compilation: "+error);
+   VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=words.size()*4;ci.pCode=words.data();vk_check(vkCreateShaderModule(R.device,&ci,nullptr,&result),"smoke shader module");
+  };
+- module("#version 450\nvoid main(){vec2 p[3]=vec2[3](vec2(-0.8,-0.8),vec2(0.8,-0.8),vec2(0,0.8));gl_Position=vec4(p[gl_VertexIndex],0,1);}",true,objects.vs);
++ module(input?"#version 450\nlayout(location=0) in vec2 p;void main(){gl_Position=vec4(p,0,1);}":
++        "#version 450\nvoid main(){vec2 p[3]=vec2[3](vec2(-0.8,-0.8),vec2(0.8,-0.8),vec2(0,0.8));gl_Position=vec4(p[gl_VertexIndex],0,1);}",true,objects.vs);
+  module(tex ? "#version 450\nlayout(set=0,binding=0) uniform sampler2DArray tex;layout(location=0) out vec4 color;void main(){color=texelFetch(tex,ivec3(0),0);}" : "#version 450\nlayout(location=0) out vec4 color;void main(){color=vec4(1,0,0,1);}",false,objects.ps);
+  VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  VkDescriptorSet set{};
+@@ -432,6 +576,12 @@ vk_check(vkCreateSampler(R.device,&si,nullptr,&objects.sampler),"sampler");
+  for(auto& stage:stages){stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;stage.pName="main";}
+  stages[0].stage=VK_SHADER_STAGE_VERTEX_BIT;stages[0].module=objects.vs;stages[1].stage=VK_SHADER_STAGE_FRAGMENT_BIT;stages[1].module=objects.ps;
+  VkPipelineVertexInputStateCreateInfo vertex{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
++ VkVertexInputBindingDescription binding{0,24,VK_VERTEX_INPUT_RATE_VERTEX};
++ VkVertexInputAttributeDescription position{0,0,VK_FORMAT_R32G32_SFLOAT,0};
++ if(input) {
++    vertex.vertexBindingDescriptionCount=vertex.vertexAttributeDescriptionCount=1;
++    vertex.pVertexBindingDescriptions=&binding;vertex.pVertexAttributeDescriptions=&position;
++ }
+  VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};assembly.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  VkViewport viewport{0,0,float(s.extent.width),float(s.extent.height),0,1};VkRect2D scissor{{0,0},{s.extent.width,s.extent.height}};
+  VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};vp.viewportCount=vp.scissorCount=1;vp.pViewports=&viewport;vp.pScissors=&scissor;
+@@ -449,7 +599,10 @@ vk_check(vkCreateSampler(R.device,&si,nullptr,&objects.sampler),"sampler");
+  VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea=scissor;ri.layerCount=1;ri.colorAttachmentCount=1;ri.pColorAttachments=&target;
+  auto cmd=command_buffer();vkCmdBeginRendering(cmd,&ri);R.rendering=true;vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.pipeline);
+  if(tex)vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.layout,0,1,&set,0,nullptr);
+- vkCmdDraw(cmd,3,1,0,0);end_encoder();mark_gpu_written(&s);flush();
++ if(input)vkCmdBindVertexBuffers(cmd,0,1,&input->buffer,&input->offset);
++ vkCmdDraw(cmd,3,1,0,0);end_encoder();mark_gpu_written(&s);
++ if(input)finish_stream_output();
++ flush();
+  auto pixels=read_image(s,VK_IMAGE_ASPECT_COLOR_BIT,4);
+  size_t center=(size_t(s.extent.height/2)*s.extent.width+s.extent.width/2)*4;
+  if(tex)return pixels[center];
+@@ -460,6 +613,144 @@ vk_check(vkCreateSampler(R.device,&si,nullptr,&objects.sampler),"sampler");
+  fprintf(stderr,"[renderer smoke] generated GLSL triangle/readback passed (%zu red pixels)\n",red);
+  return pixels[center];
+ }
++// Same 24-byte stride and 62,424-byte prefix seen on the world map.
++// Emit vertices in an SSBO, then draw from that buffer before guest writeback.
++void stream_forward_check(Surface& target) {
++ if(!R.enabledFeatures.vertexPipelineStoresAndAtomics) {
++    fprintf(stderr,"[renderer smoke] stream-out skipped: vertex stores unsupported\n");
++    return;
++ }
++ constexpr uint32_t bytes=62424;
++ const auto address=mem::host_alloc(4*65536,4096);
++ struct Objects {
++    VkShaderModule module{};VkDescriptorSetLayout set{};VkPipelineLayout layout{};VkPipeline pipeline{};
++    ~Objects() {
++        flush();
++        if(pipeline)vkDestroyPipeline(R.device,pipeline,nullptr);
++        if(layout)vkDestroyPipelineLayout(R.device,layout,nullptr);
++        if(set)vkDestroyDescriptorSetLayout(R.device,set,nullptr);
++        if(module)vkDestroyShaderModule(R.device,module,nullptr);
++    }
++ } o;
++ const char* shader=R"(#version 450
++ layout(set=0,binding=0,std430) buffer Output { float values[]; };
++ void main() {
++     int i=gl_VertexIndex;
++     vec2 p[3]=vec2[3](vec2(-0.8,-0.8),vec2(0.8,-0.8),vec2(0,0.8));
++     values[i*6]=p[i].x;
++     values[i*6+1]=p[i].y;
++     if(i==0) values[15605]=17.0;
++     gl_Position=vec4(p[i],0,1);
++ })";
++ std::string error;
++ auto words=vk::compile_glsl(shader,true,&error);
++ require(!words.empty(),"stream producer shader compilation failed");
++ VkShaderModuleCreateInfo mc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++ mc.codeSize=words.size()*4;mc.pCode=words.data();
++ vk_check(vkCreateShaderModule(R.device,&mc,nullptr,&o.module),"stream smoke module");
++ VkDescriptorSetLayoutBinding binding{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr};
++ VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
++ sl.bindingCount=1;sl.pBindings=&binding;
++ vk_check(vkCreateDescriptorSetLayout(R.device,&sl,nullptr,&o.set),"stream smoke descriptor layout");
++ VkPipelineLayoutCreateInfo lc{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
++ lc.setLayoutCount=1;lc.pSetLayouts=&o.set;
++ vk_check(vkCreatePipelineLayout(R.device,&lc,nullptr,&o.layout),"stream smoke pipeline layout");
++ VkPipelineShaderStageCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
++ vs.stage=VK_SHADER_STAGE_VERTEX_BIT;vs.module=o.module;vs.pName="main";
++ VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
++ VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
++ ia.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
++ VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
++ rs.rasterizerDiscardEnable=VK_TRUE;rs.lineWidth=1;
++ VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
++ VkGraphicsPipelineCreateInfo pc{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
++ pc.pNext=&rendering;pc.stageCount=1;pc.pStages=&vs;pc.pVertexInputState=&vi;
++ pc.pInputAssemblyState=&ia;pc.pRasterizationState=&rs;pc.layout=o.layout;
++ vk_check(vkCreateGraphicsPipelines(R.device,R.pipelineCache,1,&pc,nullptr,&o.pipeline),"stream smoke pipeline");
++ auto emit=[&](uint32_t dst) {
++    memset(mem::ptr(dst),0,bytes);
++    auto storage=stream_scratch(bytes);
++    memset(storage.mapped,0,bytes);
++    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
++    ai.descriptorPool=R.descriptorPool;ai.descriptorSetCount=1;ai.pSetLayouts=&o.set;
++    VkDescriptorSet set{};
++    vk_check(vkAllocateDescriptorSets(R.device,&ai,&set),"stream smoke descriptor");
++    VkDescriptorBufferInfo bi{storage.buffer,0,bytes};
++    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++    write.dstSet=set;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;write.pBufferInfo=&bi;
++    vkUpdateDescriptorSets(R.device,1,&write,0,nullptr);
++    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea.extent={1,1};ri.layerCount=1;
++    auto cmd=command_buffer();
++    vkCmdBeginRendering(cmd,&ri);
++    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,o.pipeline);
++    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,o.layout,0,1,&set,0,nullptr);
++    vkCmdDraw(cmd,3,1,0,0);
++    vkCmdEndRendering(cmd);
++    smoke_stream_submit(storage,dst);
++ };
++ auto tail=[&](uint32_t dst) {
++    float value;
++    memcpy(&value,mem::ptr(dst)+bytes-4,4);
++    return value;
++ };
++ const bool async=async_stream_enabled();
++ const auto start=R.streamResolves,direct=R.streamDirect,waits=R.streamWaits,submits=R.streamSubmissions;
++ stream_batch(true);
++ for(int i=0;i<6;++i) {
++    emit(address);
++    UploadSlice input;
++    const auto before=R.streamResolves;
++    require(stream_vertex(address,bytes,input)==async,"stream prefix forwarding mode");
++    if(async) {
++        require(tail(address)==0 && R.streamResolves==before,"GPU vertex read forced CPU synchronization");
++        UploadSlice sub;
++        require(stream_vertex(address+24,bytes-24,sub) && sub.offset==24,"stream aligned subrange");
++    } else {
++        input=allocate_upload(bytes,4);
++        memcpy(input.mapped,mem::ptr(address),bytes);
++    }
++    triangle(target,nullptr,nullptr,&input);
++    require(tail(address)==17.0f,"stream guest writeback missing");
++ }
++ emit(address);
++ UploadSlice partial;
++ require(!stream_vertex(address+4,bytes,partial) && tail(address)==17.0f,"partial overlap used stale bytes");
++ emit(address);
++ resolve_stream_range(address+bytes,1);
++ if(async)require(!tail(address),"adjacent range forced a stream wait");
++ resolve_stream_range(address+bytes-1,1);
++ require(tail(address)==17.0f,"CPU read before producer completed");
++ for(int i=0;i<4;++i) {
++    auto previous=R.streamResolves;
++    for(int n=0;n<3;++n)emit(address+n*65536);
++    require(R.streamResolves-previous==(async?1:3),"independent exports failed to batch");
++    for(int n=0;n<3;++n)require(tail(address+n*65536)==17.0f,"stream ring reuse lost an export");
++ }
++ emit(address);
++ mem::ptr(address)[5]=0x5a;
++ const uint32_t cpuFlush[]={uint32_t(gx2::OP_INVALIDATE)|(3u<<8),0x41,address+5,1};
++ gx2::execute(cpuFlush,4);
++ float x;
++ memcpy(&x,mem::ptr(address),4);
++ require(x==-0.8f && mem::ptr(address)[5]==0x5a && tail(address)==17.0f,
++         "late stream publication overwrote an explicit CPU flush");
++ for(unsigned hard:{0u,1u}) {
++    emit(address);
++    const uint32_t packet[]={uint32_t(gx2::OP_DRAW_DONE)|(1u<<8),hard};
++    gx2::execute(packet,2);
++    require(tail(address)==17.0f && !stream_output_pending(),"DrawDone or save drain missed stream exports");
++ }
++ emit(address);
++ stream_batch(false);
++ require(tail(address)==17.0f && !stream_output_pending(),"worker batch left guest writes pending");
++ emit(address);
++ require(tail(address)==17.0f && !stream_output_pending(),"inline stream output did not synchronize");
++ require(R.streamSubmissions-submits==25 && R.streamResolves-start==(async?17:25) &&
++         R.streamDirect-direct==(async?12:0),"stream submission or forwarding counts changed");
++ fprintf(stderr,"[renderer smoke] stream exports=25 direct=%llu batches=%llu fence_waits=%llu, pixels and guest bytes passed\n",
++         (unsigned long long)(R.streamDirect-direct),(unsigned long long)(R.streamResolves-start),
++         (unsigned long long)(R.streamWaits-waits));
++}
+ void vertex_window_check(Surface& s) {
+  struct Resources {
+   VkShaderModule vs=VK_NULL_HANDLE,ps=VK_NULL_HANDLE;VkPipelineLayout layout=VK_NULL_HANDLE;VkPipeline pipeline=VK_NULL_HANDLE;
+@@ -863,9 +1154,11 @@ int renderer_smoke_test() {
+    depths=read_image(depth.s,VK_IMAGE_ASPECT_DEPTH_BIT,4);stencils=read_image(depth.s,VK_IMAGE_ASPECT_STENCIL_BIT,1);
+    for(size_t i=0;i<stencils.size();++i){float value;memcpy(&value,depths.data()+i*4,4);require(value==0.25f&&stencils[i]==0xa5,"depth/stencil clear differs");}
+    fprintf(stderr,"[renderer smoke] depth/stencil upload and clear passed\n");
++   tiled_overlay_check();
++   cpu_overlay_check();
+    depth_copy_check();
+    volume_target_check();
+-   Image rendered(64,64,0x1a);dynamic_uniform_check(rendered.s);vertex_window_check(rendered.s);triangle(rendered.s);
++   Image rendered(64,64,0x1a);stream_forward_check(rendered.s);dynamic_uniform_check(rendered.s);vertex_window_check(rendered.s);triangle(rendered.s);
+    if(R.tv.scan)destroy_surface_image(R.tv.scan.get());R.tv.scan=std::make_unique<Surface>();auto& scan=*R.tv.scan;scan.width=64;scan.height=64;scan.format=0x1a;scan.fmt=format_info(scan.format,false);create_surface_image(&scan,false);resample(&rendered.s,&scan,1);mark_gpu_written(&scan);
+    auto capturePath=std::filesystem::temp_directory_path()/("wwhd-vulkan-smoke-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".png");
+    request_tv_dump(capturePath.string(),0);swap();
+diff --git a/runtime/src/gfx/vulkan/surfaces.cpp b/runtime/src/gfx/vulkan/surfaces.cpp
+index 2c350c7fb57f7b6ba36b3eee9137376b602ae131..016055df72481d79af085b353ad5b28163a3b62e 100644
+--- a/runtime/src/gfx/vulkan/surfaces.cpp
++++ b/runtime/src/gfx/vulkan/surfaces.cpp
+@@ -320,6 +320,18 @@ Surface* sampled_texture(const uint32_t* w, bool isDepthSampler) {
+ }
+ 
+ 
++// GX2 render registers can describe a wider linear stride than the default
++// geometry returned by AddrLib. Include the last slice in watches and queries.
++static uint64_t guest_span(const Surface* s,uint32_t level) {
++    const auto& info=guest_info(s,level);
++    const auto mode=static_cast<Latte::E_HWTILEMODE>(info.hwTileMode);
++    if(level || !s->pitch || s->fmt.compressed ||
++       (mode!=Latte::E_HWTILEMODE::TM_LINEAR_GENERAL && mode!=Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED))
++        return info.surfSize;
++    const uint64_t rows=uint64_t(s->slices-1)*info.height+s->height;
++    return std::max<uint64_t>(info.surfSize,((rows-1)*s->pitch+s->width)*s->fmt.bytesPerBlock);
++}
++
+ static void decode_level(Surface* s, uint32_t level, uint32_t base, std::vector<uint8_t>& out, uint32_t& outW,
+                          uint32_t& outH, uint32_t& outSlices) {
+     const FormatInfo& f = s->fmt;
+@@ -382,9 +394,9 @@ static uint64_t sparse_hash(Surface* s) {
+         // Keep the default path's original streaming loop, without diagnostics.
+         uint64_t h = 0xcbf29ce484222325ull;
+         for(uint32_t level = 0; level < s->mips; ++level) {
+-            const auto& info = guest_info(s, level);
++            const size_t span = size_t(std::min<uint64_t>(guest_span(s,level),0x100000000ull-mip_base(s,level)));
+             const auto* bytes = mem::ptr(mip_base(s, level));
+-            size_t size = size_t(info.surfSize), step = std::max<size_t>((size / 256) & ~size_t(7), 8);
++            size_t size = span, step = std::max<size_t>((size / 256) & ~size_t(7), 8);
+             size_t offset = 0;
+             for(; offset < size && size - offset >= 8; offset += step) {
+                 uint64_t value;
+@@ -403,11 +415,11 @@ static uint64_t sparse_hash(Surface* s) {
+     if(!enabled) {
+         uint64_t hash = SparseHashMemo<>::basis;
+         for(uint32_t level = 0; level < s->mips; ++level) {
+-            const auto& info = guest_info(s, level);
+-            const auto counts = sparse_sample_counts(size_t(info.surfSize));
++            const size_t span = size_t(std::min<uint64_t>(guest_span(s,level),0x100000000ull-mip_base(s,level)));
++            const auto counts = sparse_sample_counts(span);
+             sparseStats.sampleBytes += counts.bytes;
+             sparseStats.mixerWords += counts.words;
+-            sparse_sample_words(mem::ptr(mip_base(s, level)), size_t(info.surfSize),
++            sparse_sample_words(mem::ptr(mip_base(s, level)), span,
+                 [&](uint64_t value, size_t) {
+                     hash = (hash ^ value) * 0x100000001b3ull;
+                 });
+@@ -421,9 +433,9 @@ static uint64_t sparse_hash(Surface* s) {
+     auto runMemo = [&](auto& memo) {
+         memo.begin();
+         for(uint32_t level = 0; level < s->mips; ++level) {
+-            const auto& info = guest_info(s, level);
+-            if(collectStats) sparseStats.sampleBytes += sparse_sample_counts(size_t(info.surfSize)).bytes;
+-            sparse_sample_words(mem::ptr(mip_base(s, level)), size_t(info.surfSize),
++            const size_t span = size_t(std::min<uint64_t>(guest_span(s,level),0x100000000ull-mip_base(s,level)));
++            if(collectStats) sparseStats.sampleBytes += sparse_sample_counts(span).bytes;
++            sparse_sample_words(mem::ptr(mip_base(s, level)), span,
+                 [&](uint64_t value, size_t) { memo.add(value); });
+         }
+         SparseHashStats discarded;
+@@ -1118,6 +1130,11 @@ static void upload_pixels(Surface* s, const std::vector<uint8_t>& packed,
+ }
+ void upload_surface(Surface* s) {
+     if(!s||!s->image||s->gpuWritten)return;
++    // A stream export can alias a sampled image even after this frame's
++    // upload check. Its ordered publication resets the once-per-frame gate.
++    if(stream_output_pending()) {
++        for(uint32_t i=0;i<s->mips;++i)resolve_stream_range(mip_base(s,i),guest_span(s,i));
++    }
+     // All callers, including render attachments, share the once-per-frame
+     // check. Invalidation resets lastCheckedFrame for writes within a frame.
+     if (s->lastCheckedFrame == R.frame) return;
+@@ -1133,7 +1150,7 @@ void upload_surface(Surface* s) {
+     if(levels>ranges.size())throw std::runtime_error("GX2 texture has too many mip levels");
+     for(uint32_t level=0;level<levels;++level) {
+         uint32_t base=mip_base(s,level);
+-        ranges[level]={base,uint32_t(std::min<uint64_t>(guest_info(s,level).surfSize,0x100000000ull-base))};
++        ranges[level]={base,uint32_t(std::min<uint64_t>(guest_span(s,level),0x100000000ull-base))};
+     }
+     s->dataSize=ranges[0].second;
+     bool full = s->dirty || !s->watched;
+@@ -1408,7 +1425,7 @@ static bool invalidation_hits(Surface* s,uint32_t base,uint32_t addr,uint64_t en
+     // invalidate it. Count only range checks that actually reset state.
+     if(!s->gpuWritten&&s->dirty&&s->lastCheckedFrame==~0ull)return false;
+     uint64_t bytes=std::max<uint64_t>(s->dataSize,uint64_t(s->pitch)*s->height*s->fmt.bytesPerBlock);
+-    if (s->gpuWritten) bytes=std::max<uint64_t>(bytes,guest_info(s,0).surfSize);
++    if (s->gpuWritten) bytes=std::max<uint64_t>(bytes,guest_span(s,0));
+     bool baseHit=uint64_t(base)<end&&uint64_t(addr)<uint64_t(base)+bytes;
+     bool mipHit=false;
+     if(!baseHit&&s->mipAddr&&s->mips>1) {
+@@ -1450,7 +1467,7 @@ static void invalidation_footprint(Surface* s,uint32_t base,uint64_t& lo,uint64_
+     lo=0;hi=~uint64_t{0};
+     try {
+         uint64_t bytes=std::max<uint64_t>(s->dataSize,uint64_t(s->pitch)*s->height*s->fmt.bytesPerBlock);
+-        bytes=std::max<uint64_t>(bytes,guest_info(s,0).surfSize);
++        bytes=std::max<uint64_t>(bytes,guest_span(s,0));
+         uint64_t l=base,h=uint64_t(base)+bytes;
+         if(s->mipAddr&&s->mips>1)
+             for(uint32_t level=1;level<s->mips;++level) {
+@@ -1460,6 +1477,68 @@ static void invalidation_footprint(Surface* s,uint32_t base,uint64_t& lo,uint64_
+         lo=l;hi=h;
+     } catch(...) {}
+ }
++// The guest packs depth/stencil into one word. Vulkan exposes two independent
++// copy planes. For volumes the selected slice is Z, never an array layer.
++struct OverlayPlane {
++    VkImageAspectFlags aspect;
++    uint32_t offset, guestBytes, hostBytes;
++};
++static VkBufferImageCopy overlay_box(const Surface* s, OverlayPlane p, uint32_t z,
++                                     uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
++    const bool volume=s->imageType==VK_IMAGE_TYPE_3D;
++    VkBufferImageCopy box{};
++    box.imageSubresource={p.aspect,0,volume?0:z,1};
++    box.imageOffset={int32_t(x),int32_t(y),int32_t(volume?z:0)};
++    box.imageExtent={w,h,1};
++    return box;
++}
++
++// At most the two endpoints of a contiguous flush can split a texel.
++// Read just its native footprint. Downsampling the whole image here would
++// also change unmodified channels of scaled neighbours.
++static std::vector<uint8_t> read_overlay_box(Surface* s,const VkBufferImageCopy& box,uint32_t bytes) {
++    const size_t size=size_t(box.imageExtent.width)*box.imageExtent.height*bytes;
++    std::vector<uint8_t> data(size);
++    auto b=create_readback_buffer(size);
++    try {
++        transition_image(s,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
++        auto cmd=command_buffer();
++        vkCmdCopyImageToBuffer(cmd,s->image,s->layout,b.buffer,1,&box);
++        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
++        barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
++        barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
++        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,
++                             1,&barrier,0,nullptr,0,nullptr);
++        flush();
++        memcpy(data.data(),b.mapped,size);
++    } catch(...) { defer_buffer(b);throw; }
++    defer_buffer(b);
++    return data;
++}
++
++// Inverse of formats.cpp convert_row for the packed formats that can be
++// split by a byte-range write. Stencil and raw planes are copied directly.
++static void encode_overlay_pixel(Convert kind,const uint8_t* src,uint8_t* dst,uint32_t bytes) {
++    if(kind==Convert::D24S8 || kind==Convert::D24_R32F) {
++        float depth;
++        memcpy(&depth,src,4);
++        const uint32_t value=std::isfinite(depth)?
++            uint32_t(std::round(std::clamp(double(depth),0.0,1.0)*16777215.0)):0;
++        memcpy(dst,&value,3);
++        return;
++    }
++    auto q=[&](unsigned c,unsigned max){return (src[c]*max+127)/255;};
++    uint16_t packed;
++    switch(kind) {
++    case Convert::RGB565: packed=q(0,31)|(q(1,63)<<5)|(q(2,31)<<11);break;
++    case Convert::RGBA5551: packed=q(0,31)|(q(1,31)<<5)|(q(2,31)<<10)|(q(3,1)<<15);break;
++    case Convert::ABGR1555: packed=(q(0,31)<<11)|(q(1,31)<<6)|(q(2,31)<<1)|q(3,1);break;
++    case Convert::RGBA4: packed=q(0,15)|(q(1,15)<<4)|(q(2,15)<<8)|(q(3,15)<<12);break;
++    default: memcpy(dst,src,bytes);return;
++    }
++    memcpy(dst,&packed,2);
++}
++
+ // An explicit CPU + texture flush transfers only the announced guest bytes.
+ // A texture barrier alone never discards a GPU producer. Preserve neighbouring
+ // pixels in the device image, even for subrectangles in tiled memory.
+@@ -1480,10 +1559,14 @@ static void cpu_texture_update(Surface* s,uint64_t begin,uint64_t end) {
+         ++g_stat_invalidated_surfaces;
+         return;
+     }
+-    // Only byte-identical colour formats can merge part of a texel without
+-    // encoding the host depth/converted format back to the guest layout.
+-    if(s->imageType!=VK_IMAGE_TYPE_2D || s->fmt.depth || s->fmt.convert!=Convert::NONE ||
+-       s->fmt.hostBytesPerBlock!=bytes || begin>=uint64_t(s->addr)+length)return;
++    if(begin>=uint64_t(s->addr)+length)return;
++    const bool depthLayout=s->fmt.depth || s->fmt.convert==Convert::D24_R32F;
++    const bool d24=s->fmt.convert==Convert::D24S8 || s->fmt.convert==Convert::D24_R32F;
++    const uint32_t depthBytes=s->fmt.pixel==VK_FORMAT_D16_UNORM?2:4;
++    OverlayPlane primary{s->fmt.depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT,0,
++                         d24?3u:s->fmt.depth?depthBytes:bytes,
++                         s->fmt.depth?depthBytes:s->fmt.hostBytesPerBlock};
++    OverlayPlane stencil{VK_IMAGE_ASPECT_STENCIL_BIT,d24?3u:4u,1,1};
+     // An older linear/sRGB alias must not become the most recent writer
+     // while still holding stale neighbouring pixels.
+     adopt_newer_alias(s);
+@@ -1491,57 +1574,84 @@ static void cpu_texture_update(Surface* s,uint64_t begin,uint64_t end) {
+     std::vector<uint8_t> data;
+     std::vector<VkBufferImageCopy> copies;
+     const auto limit=[&](uint32_t x,uint32_t src,uint32_t dst) {return uint32_t(uint64_t(x)*dst/src);};
+-    // Coalesce adjacent pixels into one transfer per run. Read back only
+-    // when the caller overwrote fewer than all the channels of a pixel.
+-    for(uint32_t z=0;z<s->arrayLayers;++z) {
+-        std::vector<uint8_t> old;
+-        LatteAddrLib::CachedSurfaceAddrInfo ci{};
+-        if(Latte::TM_IsMacroTiled(tm))
+-            LatteAddrLib::SetupCachedSurfaceAddrInfo(&ci,z,0,bytes*8,info.pitch,info.height,s->slices,
+-                                                    1,tm,false,(s->swizzle>>8)&1,(s->swizzle>>9)&3);
+-        for(uint32_t y=0;y<s->height;++y) {
+-            uint32_t y0=limit(y,s->height,s->extent.height), y1=limit(y+1,s->height,s->extent.height);
+-            if(y1==y0)continue;
+-            uint32_t first=0, last=s->width;
+-            if(linear_tile_mode(tm)) {
+-                // A small linear flush often touches a single row in a large target.
+-                const uint64_t row=uint64_t(s->addr)+(uint64_t(z)*info.height+y)*info.pitch*bytes;
+-                if(row>=end || row+uint64_t(s->width)*bytes<=begin)continue;
+-                if(begin>row)first=uint32_t((begin-row)/bytes);
+-                last=uint32_t(std::min<uint64_t>(last,(end-row+bytes-1)/bytes));
+-            }
+-            std::vector<uint8_t> run;
+-            uint32_t start=0;
+-            auto finish=[&]() {
+-                if(run.empty())return;
+-                while(data.size()%4 || data.size()%bytes)data.push_back(0);
+-                VkBufferImageCopy c{};
+-                c.bufferOffset=data.size();
+-                c.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,z,1};
+-                c.imageOffset={int32_t(start),int32_t(y0),0};
+-                c.imageExtent={uint32_t(run.size()/bytes),y1-y0,1};
+-                copies.push_back(c);
+-                for(auto row=y0;row<y1;++row)data.insert(data.end(),run.begin(),run.end());
+-                run.clear();
+-            };
+-            for(uint32_t x=first;x<last;++x) {
+-                const uint64_t pos=uint64_t(s->addr)+element_offset(info,tm,x,y,z,bytes*8,s->swizzle,&ci,false);
+-                if(pos>=end || pos+bytes<=begin || pos+bytes>0x100000000ull) {finish();continue;}
+-                auto* pixel=mem::ptr(uint32_t(pos));
+-                if(begin>pos || end<pos+bytes) {
+-                    if(old.empty())old=read_guest_texels(s,z,s->width,s->height);
+-                    auto* merged=old.data()+(size_t(y)*s->width+x)*bytes;
+-                    auto lo=std::max(begin,pos)-pos, hi=std::min(end,pos+bytes)-pos;
+-                    memcpy(merged+lo,pixel+lo,hi-lo);
+-                    pixel=merged;
++    auto append=[&](VkBufferImageCopy box,const uint8_t* src,size_t rowBytes,uint32_t stride) {
++        while(data.size()%4 || data.size()%s->fmt.hostBytesPerBlock)data.push_back(0);
++        box.bufferOffset=data.size();
++        copies.push_back(box);
++        for(uint32_t i=0;i<box.imageExtent.height;++i) {
++            data.insert(data.end(),src,src+rowBytes);
++            src+=stride;
++        }
++    };
++    auto update=[&](OverlayPlane plane) {
++        const auto conversion=plane.aspect==VK_IMAGE_ASPECT_STENCIL_BIT ||
++                              s->fmt.convert==Convert::X24_8_32F?Convert::NONE:s->fmt.convert;
++        auto decode=[&](uint8_t* out,const uint8_t* pixel) {
++            if(conversion==Convert::NONE)memcpy(out,pixel,plane.hostBytes);
++            else if(plane.guestBytes==3) {
++                uint8_t packed[4]{};
++                memcpy(packed,pixel,3);
++                convert_row(conversion,packed,out,1);
++            } else convert_row(conversion,pixel,out,1);
++        };
++        std::vector<uint8_t> run;
++        for(uint32_t z=0;z<s->slices;++z) {
++            LatteAddrLib::CachedSurfaceAddrInfo ci{};
++            if(Latte::TM_IsMacroTiled(tm))
++                LatteAddrLib::SetupCachedSurfaceAddrInfo(&ci,z,0,bytes*8,info.pitch,info.height,s->slices,
++                                                        1,tm,depthLayout,(s->swizzle>>8)&1,(s->swizzle>>9)&3);
++            for(uint32_t y=0;y<s->height;++y) {
++                const auto y0=limit(y,s->height,s->extent.height),y1=limit(y+1,s->height,s->extent.height);
++                if(y1==y0)continue;
++                uint32_t first=0,last=s->width;
++                if(linear_tile_mode(tm)) {
++                    const uint64_t row=uint64_t(s->addr)+(uint64_t(z)*info.height+y)*info.pitch*bytes;
++                    if(row>=end || row+uint64_t(s->width)*bytes<=begin)continue;
++                    if(begin>row)first=uint32_t((begin-row)/bytes);
++                    last=uint32_t(std::min<uint64_t>(last,(end-row+bytes-1)/bytes));
++                }
++                uint32_t start=0;
++                auto finish=[&] {
++                    if(run.empty())return;
++                    append(overlay_box(s,plane,z,start,y0,uint32_t(run.size()/plane.hostBytes),y1-y0),
++                           run.data(),run.size(),0);
++                    run.clear();
++                };
++                for(uint32_t x=first;x<last;++x) {
++                    const uint64_t pos=uint64_t(s->addr)+plane.offset+
++                        element_offset(info,tm,x,y,z,bytes*8,s->swizzle,&ci,depthLayout);
++                    const auto stop=pos+plane.guestBytes;
++                    if(pos>=end || stop<=begin || stop>0x100000000ull) {finish();continue;}
++                    const auto x0=limit(x,s->width,s->extent.width),x1=limit(x+1,s->width,s->extent.width);
++                    if(x0==x1)continue;
++                    const auto* pixel=mem::ptr(uint32_t(pos));
++                    if(begin>pos || end<stop) {
++                        finish();
++                        auto box=overlay_box(s,plane,z,x0,y0,x1-x0,y1-y0);
++                        auto native=read_overlay_box(s,box,plane.hostBytes);
++                        const auto lo=std::max(begin,pos)-pos,hi=std::min(end,stop)-pos;
++                        for(size_t i=0;i<native.size();i+=plane.hostBytes) {
++                            uint8_t guest[16]{},converted[16]{};
++                            encode_overlay_pixel(conversion,native.data()+i,guest,plane.guestBytes);
++                            memcpy(guest+lo,pixel+lo,hi-lo);
++                            decode(converted,guest);
++                            memcpy(native.data()+i,converted,plane.hostBytes);
++                        }
++                        const auto stride=(x1-x0)*plane.hostBytes;
++                        append(box,native.data(),stride,stride);
++                    } else {
++                        if(run.empty())start=x0;
++                        uint8_t value[16]{};
++                        decode(value,pixel);
++                        for(auto col=x0;col<x1;++col)run.insert(run.end(),value,value+plane.hostBytes);
++                    }
+                 }
+-                auto x0=limit(x,s->width,s->extent.width),x1=limit(x+1,s->width,s->extent.width);
+-                if(run.empty())start=x0;
+-                for(auto col=x0;col<x1;++col)run.insert(run.end(),pixel,pixel+bytes);
++                finish();
+             }
+-            finish();
+         }
+-    }
++    };
++    update(primary);
++    if(s->fmt.stencil)update(stencil);
+     if(copies.empty())return;
+     transition_image(s,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+     upload_pixels(s,data,copies);
+diff --git a/runtime/src/gx2/gx2_core.cpp b/runtime/src/gx2/gx2_core.cpp
+index 5cb8b86f5bbe806d5810078d531c4105fe00d823..feb8af2c5868038e50807d03a9b0212c0d2e71c2 100644
+--- a/runtime/src/gx2/gx2_core.cpp
++++ b/runtime/src/gx2/gx2_core.cpp
+@@ -328,7 +328,15 @@ static void render_thread_main() {
+         }
+         {
+             std::lock_guard<std::recursive_mutex> lk(g_exec_mutex);
+-            render::with_autorelease_pool([] { execute(g_q_work.data(), (uint32)g_q_work.size()); });
++            render::with_autorelease_pool([] {
++#ifdef WWHD_HAS_VULKAN
++                if (render::vulkan()) gfxvk::stream_batch(true);
++#endif
++                execute(g_q_work.data(), (uint32)g_q_work.size());
++#ifdef WWHD_HAS_VULKAN
++                if (render::vulkan()) gfxvk::stream_batch(false);
++#endif
++            });
+         }
+         g_q_work.clear();
+     }
+@@ -509,6 +517,12 @@ static void stream_out_context(const uint32* words) {
+     const auto wordAddress = [](uint32 addr, uint32 high) {
+         return !high && addr >= 0x10000 && !(addr & 3);
+     };
++#ifdef WWHD_HAS_VULKAN
++    if (render::vulkan()) {
++        if (control & 1) gfxvk::resolve_stream_range(words[1], 4);
++        if (((control >> 1) & 3) == 2) gfxvk::resolve_stream_range(words[3], 4);
++    }
++#endif
+     if ((control & 1) && wordAddress(words[1], words[2])) st32(words[1], cursor);
+     switch ((control >> 1) & 3) {
+     case 0: cursor = words[3]; break;
+@@ -533,6 +547,9 @@ static void execute_list(uint32 list, uint32 bytes) {
+         LOG("[gx2] invalid display list range %08X + %u", list, bytes);
+         return;
+     }
++#ifdef WWHD_HAS_VULKAN
++    if (render::vulkan()) gfxvk::resolve_stream_range(list, bytes);
++#endif
+     const uint32* words = (const uint32*)mem::ptr(list);
+     const uint32 count = bytes / 4;
+     for (uint32 i = 0; i < count;) {
+@@ -547,6 +564,10 @@ static void execute_list(uint32 list, uint32 bytes) {
+                 return;
+             }
+             execute_one(op, payload, n, {list, i * 4, native});
++#ifdef WWHD_HAS_VULKAN
++            if (render::vulkan() && (op == OP_DRAW || op == OP_CALL))
++                gfxvk::resolve_stream_range(list, bytes);
++#endif
+             i += 1 + n;
+             continue;
+         }
+@@ -667,6 +688,22 @@ static void execute_one(Op op, const uint32* p, uint32 n, ListWord word) {
+ }
+ 
+ static void execute_op(Op op, const uint32* p, uint32 n, ListWord word) {
++#ifdef WWHD_HAS_VULKAN
++    // Draws check individual guest reads. CPU-visible commands (including
++    // DrawDone, save-state drains and render_sync fences) publish all exports.
++    if (render::vulkan()) {
++        switch (op) {
++        case OP_SET_REGS: case OP_SET_CONTEXT: case OP_SETUP_CONTEXT:
++        case OP_NOP: case OP_STREAM_OUT_CONTEXT: case OP_STREAM_OUT_TRACE:
++        case OP_DRAW: case OP_DRAW_INDEXED: case OP_CALL:
++            break;
++        case OP_INVALIDATE:
++            gfxvk::resolve_stream_range(p[1], p[2], (p[0] & 0x40) && p[2] < 0x10000000);
++            break;
++        default: gfxvk::finish_stream_output(); break;
++        }
++    }
++#endif
+     switch (op) {
+     case OP_NOP: break;
+     case OP_STREAM_OUT_CONTEXT: stream_out_context(p); break;

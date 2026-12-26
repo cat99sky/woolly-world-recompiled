@@ -8,11 +8,14 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / ".build"
 RUNTIME = WORK / "runtime"
 REMOTE = "https://github.com/cat99sky/twilight-princess-hd-recomp.git"
+PATCH_DIR = ROOT / "runtime-patches"
+PATCH_BASE = "2b1a6adba01279d7b0b6e174242db3a117c978e3"
 REVISION = "661056590dcab025df91ca8366575f6b21c9dc20"
 PREVIOUS_REVISION = "e08a2e8e3544a864e13ee29dd899c2245846844b"
 LEGACY_REVISIONS = (
@@ -53,6 +56,27 @@ def fetch_runtime():
         subprocess.run(git + ["fetch", "--depth=1", REMOTE, REVISION], check=True)
         subprocess.run(git + ["checkout", "--detach", REVISION], check=True)
     print(f"Runtime {REVISION}", flush=True)
+
+
+def check_patches():
+    """Replay the published changes in a disposable index, separate from player builds."""
+    series = sorted(PATCH_DIR.glob("*.patch"))
+    if not series:
+        raise ValueError("No runtime patches found.")
+    with tempfile.TemporaryDirectory(prefix="yww-patches-") as repo:
+        subprocess.run(["git", "init", "--bare", "-q", repo], check=True)
+        git = ["git", "-C", repo]
+        subprocess.run(git + ["fetch", "--no-tags", "--depth=1", REMOTE, PATCH_BASE, REVISION],
+                       check=True)
+        subprocess.run(git + ["read-tree", PATCH_BASE], check=True)
+        for patch in series:
+            print(f"Checking {patch.name}", flush=True)
+            subprocess.run(git + ["apply", "--cached", str(patch)], check=True)
+        actual = subprocess.check_output(git + ["write-tree"], text=True).strip()
+        expected = subprocess.check_output(git + ["rev-parse", REVISION + "^{tree}"], text=True).strip()
+        if actual != expected:
+            raise ValueError(f"Runtime tree mismatch. Replayed {actual}, expected {expected}.")
+        print(f"{len(series)} patches reproduce {REVISION} (tree {actual}).", flush=True)
 
 
 def build(game):
@@ -114,6 +138,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("fetch", help="fetch and check the pinned public runtime")
+    sub.add_parser("check-patches", help="replay the runtime patches and compare the entire pinned tree")
     sub.add_parser("smoke", help="compile a placeholder runtime without game data")
     for name in ("verify", "build", "run"):
         cmd = sub.add_parser(name)
@@ -124,6 +149,8 @@ def main():
     args = parser.parse_args()
     if args.action == "fetch":
         fetch_runtime()
+    elif args.action == "check-patches":
+        check_patches()
     elif args.action == "smoke":
         build(None)
     elif args.action == "build":

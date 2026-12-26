@@ -1,0 +1,1418 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3a27433e3ed24f73501ca9149a16d68f26c4f9b6..19fedecd1a8e2ea4162edb2c5abdc48efee495ce 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -268,7 +268,7 @@ target_compile_options(mod_package_test PRIVATE -UNDEBUG)
+ target_link_libraries(mod_package_test PRIVATE ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS})
+ 
+ # Synthetic integration tests call the real guest filesystem HLE handlers.
+-add_executable(mod_content_fs_test runtime/tools/mod_content_fs_test.cpp runtime/src/hle/fs.cpp runtime/src/mods/content.cpp runtime/src/mods/mod_archive.cpp)
++add_executable(mod_content_fs_test runtime/tools/mod_content_fs_test.cpp runtime/src/hle/mp_tasks.cpp runtime/src/hle/fs.cpp runtime/src/mods/content.cpp runtime/src/mods/mod_archive.cpp)
+ target_include_directories(mod_content_fs_test PRIVATE runtime/src runtime/include)
+ target_compile_options(mod_content_fs_test PRIVATE -UNDEBUG)
+ target_link_libraries(mod_content_fs_test PRIVATE ZLIB::ZLIB Threads::Threads)
+@@ -417,6 +417,7 @@ target_compile_options(mod_cemu_test PRIVATE -UNDEBUG)
+ add_test(NAME mod_cemu COMMAND mod_cemu_test)
+ add_test(NAME mod_content_fs_off COMMAND mod_content_fs_test off)
+ add_test(NAME mod_content_fs_on COMMAND mod_content_fs_test on)
++set_tests_properties(mod_content_fs_on mod_content_fs_off PROPERTIES TIMEOUT 30)
+ add_test(NAME mod_cemu_backend COMMAND mod_package_test --cemu-backend)
+ add_test(NAME mod_cemu_startup COMMAND mod_package_test --cemu-startup)
+ add_test(NAME mod_content_startup COMMAND mod_package_test --content-startup)
+diff --git a/runtime/src/gfx/vulkan/backend.h b/runtime/src/gfx/vulkan/backend.h
+index e953f6d22348f6b94cfab07e0ec1462ebc2fe7d1..3b747ded1fa087576f3bb678dc63f858f92765b4 100644
+--- a/runtime/src/gfx/vulkan/backend.h
++++ b/runtime/src/gfx/vulkan/backend.h
+@@ -117,6 +117,8 @@ struct Renderer {
+  std::array<uint64_t,7> vertexHistoryDistances{};
+  uint64_t vertexDeclaredBytes=0,vertexCopiedBytes=0;
+  uint64_t vertexReuseChecks=0,vertexReuseHits=0,vertexReuseBytes=0,vertexReuseCompareNs=0;
++ Buffer streamScratch{};
++ std::unordered_map<uint32_t, Surface> zeroTextures;
+  std::vector<Buffer> garbageBuffers;
+  std::vector<bufcache::Region> garbageCacheRegions; // buffer cache regions replaced while recording
+  struct RetiredImage { VkImage image;VkDeviceMemory memory;std::vector<VkImageView> views; }; std::vector<RetiredImage> garbageImages;
+@@ -190,6 +192,8 @@ Surface* depth_target(const uint32_t*,uint32_t* slice=nullptr);
+ Surface* surface_from_color_buffer(uint32_t,uint32_t* firstSlice=nullptr,uint32_t* numSlices=nullptr);
+ Surface* surface_from_depth_buffer(uint32_t,uint32_t* firstSlice=nullptr,uint32_t* numSlices=nullptr);
+ Surface* sampled_texture(const uint32_t*,bool);
++Surface& zero_texture(uint32_t dim, bool integer, bool depth);
++Buffer stream_scratch(VkDeviceSize bytes);
+ bool null_sampled_images_enabled();
+ void upload_surface(Surface*);
+ void resample(Surface*,Surface*,uint32_t slices,float uMax=1,float vMax=1,uint32_t dstW=0,uint32_t dstH=0);
+diff --git a/runtime/src/gfx/vulkan/draw.cpp b/runtime/src/gfx/vulkan/draw.cpp
+index a0669488c904bfb8c1dceeea08e72c600095a6a3..0a4d7b75d97c3967efcbd50b90c506d728fefb4d 100644
+--- a/runtime/src/gfx/vulkan/draw.cpp
++++ b/runtime/src/gfx/vulkan/draw.cpp
+@@ -1557,7 +1557,7 @@ struct StreamOutCapture {
+   std::array<Span, LATTE_NUM_STREAMOUT_BUFFER> slots{};
+   Buffer storage{};
+   uint32_t verticesPerInstance = 0;
+-  ~StreamOutCapture() { if (storage.buffer) defer_buffer(storage); }
++  // Storage is borrowed from the renderer until synchronous writeback.
+ };
+ 
+ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
+@@ -1720,13 +1720,15 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
+         ++reports;
+         LOG("[vulkan] unbound sampled image frame=%llu stage=%s shader=%016llX unit=%u binding=%d action=%s",
+             (unsigned long long)(R.frame + 1), sh->vertex ? "vs" : "ps",
+-            (unsigned long long)sh->key, unit, binding, supported ? "null-descriptor" : "skip-draw");
++            (unsigned long long)sh->key, unit, binding, supported ? "null-descriptor" : "zero-texture");
+       }
+-      if (!supported) return {};
+-      // The guest left the resource unbound. A combined descriptor still
+-      // requires a valid sampler even when robustness2 permits a null view.
+-      info = {sampler(samplerWords, sh->dec->textureUsesDepthCompare[unit], false, false),
+-              VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
++      const bool compare = sh->dec->textureUsesDepthCompare[unit];
++      const bool integer = sh->dec->textureIsIntegerFormat[unit];
++      VkImageView view = VK_NULL_HANDLE;
++      if (!supported)
++        view = zero_texture(uint32_t(sh->dec->textureUnitDim[unit]), integer, compare).view;
++      info = {sampler(samplerWords, compare, integer, false), view,
++              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+       continue;
+     }
+     upload_surface(s);
+@@ -1901,9 +1903,7 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
+   auto& p = pipeline(r, vs, nullptr, fs, primitive_topology(prim), colors, nullptr);
+   if (!p.pipeline) return "pipeline";
+   end_encoder();
+-  capture.storage = create_buffer(storageSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+-      VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
++  capture.storage = stream_scratch(storageSize);
+   auto* output = static_cast<uint8_t*>(capture.storage.mapped);
+   memset(output, 0, capture.storage.size);
+   for (const auto& span : capture.slots)
+@@ -2021,7 +2021,62 @@ void trace_stream_out_vertex(uint64_t frame, uint64_t sequence, uint64_t drawId,
+       newest->stride, newest->vs, newest->mask, (unsigned long long)(hi - lo));
+ }
+ } // namespace
+-void reset_feedback_images() { reset_feedback_scratch(); }
++// The renderer serializes draws and flushes before reading guest exports.
++// Reuse only that completed storage, and expose only the active descriptor range.
++Buffer stream_scratch(VkDeviceSize bytes) {
++  auto& scratch = R.streamScratch;
++  if (scratch.size < bytes) {
++    auto next = create_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
++        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
++        VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
++    if (scratch.buffer) defer_buffer(scratch);
++    scratch = next;
++  }
++  Buffer slice = scratch;
++  slice.size = bytes;
++  return slice;
++}
++
++// Devices without nullDescriptor still need a valid view of the shader's type.
++Surface& zero_texture(uint32_t dim, bool integer, bool depth) {
++  if (dim == uint32_t(E_DIM::DIM_2D_MSAA)) dim = uint32_t(E_DIM::DIM_2D);
++  const uint32_t key = dim | (uint32_t(integer) << 8) | (uint32_t(depth) << 9);
++  auto& s = R.zeroTextures[key];
++  if (!s.image) {
++    s.width = s.height = s.pitch = 1;
++    s.dim = dim;
++    s.slices = dim == uint32_t(E_DIM::DIM_CUBEMAP) ? 12 :
++               dim == uint32_t(E_DIM::DIM_2D_ARRAY) ? 2 : 1;
++    s.isDepth = depth;
++    s.format = depth ? 0x0e : integer ? 0x11a : 0x1a;
++    s.fmt = format_info(s.format, depth);
++    create_surface_image(&s, false);
++    end_encoder();
++    transition_image(&s, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
++    VkImageSubresourceRange range{s.aspect, 0, 1, 0, s.arrayLayers};
++    if (depth) {
++      VkClearDepthStencilValue zero{};
++      vkCmdClearDepthStencilImage(command_buffer(), s.image, s.layout, &zero, 1, &range);
++    } else {
++      VkClearColorValue zero{};
++      vkCmdClearColorImage(command_buffer(), s.image, s.layout, &zero, 1, &range);
++    }
++  }
++  if (s.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
++    transition_image(&s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++                     VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++                     VK_ACCESS_SHADER_READ_BIT);
++  return s;
++}
++
++void reset_feedback_images() {
++  reset_feedback_scratch();
++  if (R.streamScratch.buffer) defer_buffer(R.streamScratch);
++  R.streamScratch = {};
++  for (auto& [_, s] : R.zeroTextures) destroy_surface_image(&s);
++  R.zeroTextures.clear();
++}
+ UploadSlice vertex_window_smoke_snapshot(uint32_t binding,uint32_t address,
+     uint32_t reservation,uint32_t windowOffset,uint32_t windowLength,
+     const void* data,bool poisonUnused) {
+diff --git a/runtime/src/gfx/vulkan/shaders.cpp b/runtime/src/gfx/vulkan/shaders.cpp
+index 59d14d165e8495dd07f567c13f4500836852ba61..b51b101f61393cc04f7ddb524e51e555ad639e5e 100644
+--- a/runtime/src/gfx/vulkan/shaders.cpp
++++ b/runtime/src/gfx/vulkan/shaders.cpp
+@@ -82,10 +82,14 @@ struct DiskShader {
+     std::string source;
+     std::vector<uint32_t> words;
+     bool vertex;
+-    bool fromDisk = false, used = false;
+     size_t record_bytes() const { return 20 + source.size() + words.size() * 4; }
+ };
+-std::unordered_map<uint64_t, DiskShader> diskShaders;
++// Immutable shader data may outlive a render-thread cache eviction while being saved.
++struct DiskEntry {
++    std::shared_ptr<const DiskShader> shader;
++    bool fromDisk, used;
++};
++std::unordered_map<uint64_t, DiskEntry> diskShaders;
+ std::vector<uint64_t> evictionCandidates;
+ std::string diskPath;
+ bool diskInitialized = false, diskDirty = false;
+@@ -120,7 +124,7 @@ bool cache_spirv_valid(const std::vector<uint32_t>& words) {
+     return words.size()>5;
+ }
+ bool decode_disk_cache(const std::vector<uint8_t>& file,
+-                      std::unordered_map<uint64_t,DiskShader>& result) {
++                      std::unordered_map<uint64_t,DiskEntry>& result) {
+     // 8-byte schema, fingerprint, payload length, checksum, record count.
+     if(file.size()<40 || file.size()>maxCacheBytes || memcmp(file.data(),"WWVKSC02",8)) return false;
+     size_t pos=8; uint64_t fingerprint,length,checksum,count;
+@@ -128,7 +132,7 @@ bool decode_disk_cache(const std::vector<uint8_t>& file,
+        !cache_take(file,pos,length,8) || length!=file.size()-40 ||
+        !cache_take(file,pos,checksum,8) || checksum!=cache_checksum(file.data()+40,file.size()-40) ||
+        !cache_take(file,pos,count,8) || count>maxCacheEntries) return false;
+-    std::unordered_map<uint64_t,DiskShader> decoded;
++    std::unordered_map<uint64_t,DiskEntry> decoded;
+     for(uint64_t i=0;i<count;++i) {
+         uint64_t key,stage,sourceLength,wordCount;
+         if(!cache_take(file,pos,key,8) || !cache_take(file,pos,stage,4) || stage>1 ||
+@@ -137,7 +141,6 @@ bool decode_disk_cache(const std::vector<uint8_t>& file,
+            sourceLength>file.size()-pos || wordCount>(file.size()-pos-sourceLength)/4) return false;
+         DiskShader entry;
+         entry.vertex=stage!=0;
+-        entry.fromDisk=true;
+         entry.source.assign(reinterpret_cast<const char*>(file.data()+pos),size_t(sourceLength));
+         pos+=sourceLength;
+         entry.words.reserve(size_t(wordCount));
+@@ -145,7 +148,9 @@ bool decode_disk_cache(const std::vector<uint8_t>& file,
+             uint64_t word; if(!cache_take(file,pos,word,4)) return false;
+             entry.words.push_back(uint32_t(word));
+         }
+-        if(!cache_spirv_valid(entry.words) || !decoded.emplace(key,std::move(entry)).second) return false;
++        if(!cache_spirv_valid(entry.words)) return false;
++        auto shader = std::make_shared<const DiskShader>(std::move(entry));
++        if(!decoded.emplace(key, DiskEntry{std::move(shader), true, false}).second) return false;
+     }
+     if(pos!=file.size()) return false;
+     result=std::move(decoded); return true;
+@@ -821,9 +826,9 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
+     uint64_t spirvKey=cache_checksum(reinterpret_cast<const uint8_t*>(shader->glsl.data()),shader->glsl.size()) ^
+         cache_fingerprint() ^ (vertex ? 0x9E3779B97F4A7C15ull : 0xD1B54A32D192ED03ull);
+     auto cached=diskShaders.find(spirvKey);
+-    if(cached!=diskShaders.end() && cached->second.vertex==vertex && cached->second.source==shader->glsl) {
++    if(cached!=diskShaders.end() && cached->second.shader->vertex==vertex && cached->second.shader->source==shader->glsl) {
+         cached->second.used=true;
+-        shader->spirv=cached->second.words;
++        shader->spirv=cached->second.shader->words;
+         if(cached->second.fromDisk) ++stats.diskHits;
+         else ++stats.spirvReuseHits;
+     } else {
+@@ -834,7 +839,7 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
+             std::chrono::steady_clock::now()-compileStart).count();
+         if(shader->glsl.size()<=maxSourceBytes &&
+            cache_spirv_valid(shader->spirv)) {
+-            size_t oldBytes=cached==diskShaders.end() ? 0 : cached->second.record_bytes();
++            size_t oldBytes=cached==diskShaders.end() ? 0 : cached->second.shader->record_bytes();
+             size_t newBytes=20+shader->glsl.size()+shader->spirv.size()*4;
+             auto fits = [&] {
+                 return newBytes<=maxCacheBytes-(diskBytes-oldBytes) &&
+@@ -847,11 +852,12 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
+                 evictionCandidates.pop_back();
+                 auto victim=diskShaders.find(key);
+                 if(key==spirvKey || victim==diskShaders.end() || victim->second.used) continue;
+-                diskBytes-=victim->second.record_bytes();
++                diskBytes-=victim->second.shader->record_bytes();
+                 diskShaders.erase(victim);
+             }
+             if(fits()) {
+-                diskShaders.insert_or_assign(spirvKey,DiskShader{shader->glsl,shader->spirv,vertex,false,true});
++                auto compiled = std::make_shared<const DiskShader>(DiskShader{shader->glsl, shader->spirv, vertex});
++                diskShaders.insert_or_assign(spirvKey, DiskEntry{std::move(compiled), false, true});
+                 diskBytes=diskBytes-oldBytes+newBytes;
+                 ++diskRevision;
+                 diskDirty=!diskPath.empty();
+@@ -882,14 +888,14 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
+ }
+ 
+ namespace {
+-using DiskSnapshot = std::vector<std::pair<uint64_t,DiskShader>>;
++using DiskSnapshot = std::vector<std::pair<uint64_t,std::shared_ptr<const DiskShader>>>;
+ struct DiskSaveResult { uint64_t revision=0, bytes=0, ns=0; bool saved=false; };
+ std::future<DiskSaveResult> diskSaveJob;
+ DiskSnapshot snapshot_disk_shaders() {
+     auto start=std::chrono::steady_clock::now();
+     DiskSnapshot snapshot;
+     snapshot.reserve(diskShaders.size());
+-    for(const auto& entry:diskShaders) snapshot.push_back(entry);
++    for(const auto& [key, entry] : diskShaders) snapshot.emplace_back(key, entry.shader);
+     stats.diskSnapshotNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(
+         std::chrono::steady_clock::now()-start).count();
+     return snapshot;
+@@ -908,13 +914,15 @@ DiskSaveResult write_shader_snapshot(DiskSnapshot snapshot,std::string path,uint
+     try {
+         std::vector<uint8_t> payload;
+         size_t expected=0;
+-        for(const auto& [key,entry]:snapshot) {
++        for(const auto& [key, shader] : snapshot) {
++            const auto& entry = *shader;
+             size_t bytes=entry.record_bytes();
+             if(bytes>maxCacheBytes-40-expected) return finish();
+             expected+=bytes;
+         }
+         payload.reserve(expected);
+-        for(const auto& [key,entry]:snapshot) {
++        for(const auto& [key, shader] : snapshot) {
++            const auto& entry = *shader;
+             cache_put(payload,key,8); cache_put(payload,entry.vertex,4);
+             cache_put(payload,entry.source.size(),4); cache_put(payload,entry.words.size(),4);
+             payload.insert(payload.end(),entry.source.begin(),entry.source.end());
+diff --git a/runtime/src/gfx/vulkan/smoke.cpp b/runtime/src/gfx/vulkan/smoke.cpp
+index 1d9dd14250ae6a20940dd196def370fa1f53563a..801ee8dedd7fc866ebc3d72e7e01ca9855abd2ad 100644
+--- a/runtime/src/gfx/vulkan/smoke.cpp
++++ b/runtime/src/gfx/vulkan/smoke.cpp
+@@ -614,6 +614,18 @@ int renderer_smoke_test() {
+   compact_fetch_layout_check();
+   upload_arena_check();asynchronous_submission_check();buffer_cache_check();set_res_scale(1);latch_res_scale();
+   {
++   for (int kind=0;kind<3;++kind) {
++     auto& fallback=zero_texture(1,kind==1,kind==2);
++     auto bytes=read_image(fallback,fallback.aspect,4);
++     require(bytes==std::vector<uint8_t>(4,0),"fallback image must be zeroed");
++     require(zero_texture(1,kind==1,kind==2).view==fallback.view,"fallback reuse");
++   }
++   require(zero_texture(5,false,false).viewType==VK_IMAGE_VIEW_TYPE_2D_ARRAY,"fallback array");
++   auto full=stream_scratch(8192), small=stream_scratch(128);
++   require(full.buffer==small.buffer && small.size==128 && small.mapped,"stream scratch range");
++   reset_feedback_images();
++   flush();
++   fprintf(stderr,"[renderer smoke] unbound image fallback and stream storage reuse passed\n");
+    Image upload(16,16,0x1a,false,2,2);
+    upload.s.addr=mem::host_alloc(65536,256);upload.s.mipAddr=mem::host_alloc(65536,256);
+    const uint8_t rgba[4]={17,34,51,255};
+diff --git a/runtime/src/gx2/gx2_core.cpp b/runtime/src/gx2/gx2_core.cpp
+index 2f1d7c208cb88a723c2d455d01dd6cd685687628..c86d9b47b3bdea649c7189dea1b80c3c0ea20526 100644
+--- a/runtime/src/gx2/gx2_core.cpp
++++ b/runtime/src/gx2/gx2_core.cpp
+@@ -1168,7 +1168,7 @@ HLE(gx2, GX2SwapScanBuffers) {
+         auto now = std::chrono::steady_clock::now();
+         double s = std::chrono::duration<double>(now - last).count();
+         last = now;
+-        LOG("[gx2] frame %llu, %.1f swaps/s, swap interval %u, draws %llu", (unsigned long long)g_swap_count, 300 / s, g_swap_interval, g_stat_draws.load(std::memory_order_relaxed));
++        LOG("[gx2] frame %llu, %.1f swaps/s, swap interval %u, draws %llu", (unsigned long long)g_swap_count, 300 / s, g_swap_interval, (unsigned long long)g_stat_draws.load(std::memory_order_relaxed));
+         if (getenv("WWHD_SCHED_STATS")) threads::report_sched();
+     }
+ }
+diff --git a/runtime/src/hle/fs.cpp b/runtime/src/hle/fs.cpp
+index f869f662f188f870fb6a710ee7a9e86a1e80bc23..c3dc9247ec3267e50231b944f09a7f9041acaf5c 100644
+--- a/runtime/src/hle/fs.cpp
++++ b/runtime/src/hle/fs.cpp
+@@ -3,7 +3,12 @@
+ //   /vol/code/...     -> <game>/code/...
+ //   /vol/meta/...     -> <game>/meta/...
+ //   /vol/save/...     -> <save dir>/...
++#include "../platform/host.h"
+ #include "../platform/filesystem.h"
++#include <chrono>
++#ifndef _WIN32
++#include <fcntl.h>
++#endif
+ 
+ #include <array>
+ #include <cerrno>
+@@ -39,6 +44,8 @@ struct OpenFile {
+     FILE* f;
+     std::string path;  // guest path
+     std::string mode;
++    std::string pending, target;
++    bool failed = false, wrote = false, protect_nonempty = false;
+ };
+ struct OpenDir {
+     DIR* d;
+@@ -178,6 +185,85 @@ bool trace_fs() {
+     return enabled;
+ }
+ 
++// Publish one save file on successful close. Until then readers (and a
++// subsequent process after a crash) see only the previous committed version.
++static bool sync_save(FILE* f) {
++    if (fflush(f) || ferror(f)) return false;
++#ifdef _WIN32
++    return _commit(fileno(f)) == 0;
++#else
++    return fsync(fileno(f)) == 0;
++#endif
++}
++
++static bool finish_file(OpenFile& file, bool commit) {
++    const bool staged = !file.pending.empty();
++    bool ok = !file.failed;
++    if (staged && commit)
++        ok = ok && (!file.protect_nonempty || file.wrote) && sync_save(file.f);
++    if (fclose(file.f)) ok = false;
++    file.f = nullptr;
++    if (!staged) return ok;
++    if (!commit || !ok || !host::replace_file(file.pending, file.target)) {
++        std::remove(file.pending.c_str());
++        return false;
++    }
++#ifndef _WIN32
++    const auto parent = std::filesystem::path(file.target).parent_path();
++    int fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY);
++    if (fd < 0) return false;
++    const int result = fsync(fd);
++    ::close(fd);
++    return result == 0;
++#else
++    return true;
++#endif
++}
++
++// Caller holds g_fs_mutex. Never truncate the existing file on open.
++static int32_t prepare_file(OpenFile& file, const std::string& hp, const std::string& mode) {
++    if (mode.empty()) return FS_ACCESS_ERROR;
++    if (!file.path.starts_with("/vol/save/") || mode.find_first_of("wa+") == std::string::npos) {
++        file.f = fopen(hp.c_str(), mode.c_str());
++        return file.f ? FS_OK : FS_NOT_FOUND;
++    }
++    for (const auto& [_, other] : g_files)
++        if (other.target == hp) return FS_ACCESS_ERROR;
++    struct stat old{};
++    const bool exists = stat(hp.c_str(), &old) == 0;
++    if ((!exists && errno != ENOENT) || (exists && S_ISDIR(old.st_mode))) return FS_ACCESS_ERROR;
++    if (!exists && mode.front() == 'r') return FS_NOT_FOUND;
++    if (exists && mode.find('x') != std::string::npos) return FS_EXISTS;
++    file.target = hp;
++    file.protect_nonempty = exists && old.st_size > 0 && mode.front() == 'w';
++    const auto id = std::chrono::steady_clock::now().time_since_epoch().count();
++    for (int attempt = 0; attempt < 16; ++attempt) {
++        file.pending = (std::filesystem::path(hp).parent_path() /
++            (".yww-save-" + std::to_string(id) + "-" + std::to_string(attempt))).string();
++        file.f = fopen(file.pending.c_str(), "w+bx");
++        if (file.f) break;
++        if (errno != EEXIST) return FS_ACCESS_ERROR;
++    }
++    if (!file.f) return FS_ACCESS_ERROR;
++    if (exists && mode.front() != 'w') {
++        FILE* src = fopen(hp.c_str(), "rb");
++        bool ok = src != nullptr;
++        if (src) {
++            unsigned char buf[16384];
++            while (size_t n = fread(buf, 1, sizeof(buf), src)) {
++                if (fwrite(buf, 1, n, file.f) != n) { ok = false; break; }
++            }
++            if (ferror(src)) ok = false;
++            if (fclose(src)) ok = false;
++        }
++        if (!ok || host::file_seek(file.f, 0, mode.front() == 'a' ? SEEK_END : SEEK_SET)) {
++            finish_file(file, false);
++            return FS_ACCESS_ERROR;
++        }
++    }
++    return FS_OK;
++}
++
+ int32_t open_file(Cpu* c, const char* api, const std::string& gpath, const std::string& mode, uint32_t out_handle) {
+     if (gpath.empty()) {
+         if (trace_fs()) LOG("[fs] %s thread=%08X lr=%08X block=%08X empty resolved path result=%d",
+@@ -188,17 +274,21 @@ int32_t open_file(Cpu* c, const char* api, const std::string& gpath, const std::
+     if (mode.find_first_of("wa") != std::string::npos) make_parent_dirs(hp);
+     std::string m = mode;
+     if (m.find('b') == std::string::npos) m += "b";
+-    FILE* f = fopen(hp.c_str(), m.c_str());
+-    int error = f ? 0 : errno;
+-    TRACE("[fs] open %s (%s) -> %s", gpath.c_str(), mode.c_str(), f ? "ok" : "not found");
+     uint32_t handle = 0;
+-    if (f) {
++    int32_t status;
++    int error;
++    {
+         std::lock_guard<std::mutex> lk(g_fs_mutex);
+-        handle = g_next_handle++;
+-        g_files[handle] = {f, gpath, m};
+-        st32(out_handle, handle);
++        OpenFile opened{nullptr, gpath, m, {}, {}};
++        status = prepare_file(opened, hp, m);
++        error = status == FS_OK ? 0 : errno;
++        if (status == FS_OK) {
++            handle = g_next_handle++;
++            g_files.emplace(handle, std::move(opened));
++            st32(out_handle, handle);
++        }
+     }
+-    int32_t status = f ? FS_OK : FS_NOT_FOUND;
++    TRACE("[fs] open %s (%s) -> %d", gpath.c_str(), mode.c_str(), status);
+     if (trace_fs())
+         LOG("[fs] %s thread=%08X lr=%08X block=%08X guest='%s' host='%s' mode='%s' handle=%08X result=%d errno=%d",
+             api, threads::current_thread(), c->lr, arg(c, 1), gpath.c_str(), hp.c_str(), mode.c_str(), handle, status, error);
+@@ -209,11 +299,6 @@ FILE* file_locked(uint32_t h) {
+     auto it = g_files.find(h);
+     return it == g_files.end() ? nullptr : it->second.f;
+ }
+-FILE* file(uint32_t h) {
+-    std::lock_guard<std::mutex> lk(g_fs_mutex);
+-    return file_locked(h);
+-}
+-
+ int32_t stat_path(const std::string& gpath, uint32_t out) {
+     struct stat st;
+     if (stat(read_path(gpath).c_str(), &st) != 0) return FS_NOT_FOUND;
+@@ -319,11 +404,10 @@ HLE(coreinit, FSReadFileWithPos) { ret(c, (uint32_t)read_request(c, "FSReadFileW
+ static int32_t close_file(uint32_t handle) {
+     std::lock_guard<std::mutex> lk(g_fs_mutex);
+     auto it = g_files.find(handle);
+-    if (it != g_files.end()) {
+-        fclose(it->second.f);
+-        g_files.erase(it);
+-    }
+-    return FS_OK;
++    if (it == g_files.end()) return FS_ACCESS_ERROR;
++    const bool ok = finish_file(it->second, true);
++    g_files.erase(it);
++    return ok ? FS_OK : FS_ACCESS_ERROR;
+ }
+ HLE(coreinit, FSCloseFile) { ret(c, close_file(arg(c, 2))); }
+ 
+@@ -378,14 +462,20 @@ HLE(coreinit, FSGetErrorCodeForViewer) { ret(c, 0); }
+ static int32_t write_request(Cpu* c, bool positioned) {
+     uint32_t src = arg(c, 2), size = arg(c, 3), count = arg(c, 4);
+     if (!size || !count) return 0;
+-    if (!src || uint64_t(size) * count > (1ull << 32) - src) return FS_ACCESS_ERROR;
+     BlockingScope b;
+     std::lock_guard<std::mutex> lk(g_fs_mutex);
+-    FILE* f = file_locked(arg(c, positioned ? 6 : 5));
+-    if (!f) return FS_ACCESS_ERROR;
+-    if (positioned && host::file_seek(f, arg(c, 5), SEEK_SET) != 0) return FS_ACCESS_ERROR;
++    auto it = g_files.find(arg(c, positioned ? 6 : 5));
++    if (it == g_files.end() || it->second.failed) return FS_ACCESS_ERROR;
++    auto& file = it->second;
++    auto fail = [&]() { file.failed = true; return FS_ACCESS_ERROR; };
++    if (!src || uint64_t(size) * count > (1ull << 32) - src) return fail();
++    FILE* f = file.f;
++    if (file.mode.front() == 'a') {
++        if (host::file_seek(f, 0, SEEK_END)) return fail();
++    } else if (positioned && host::file_seek(f, arg(c, 5), SEEK_SET)) return fail();
+     const size_t written = fwrite(mem::ptr(src), size, count, f);
+-    if (fflush(f) != 0 || (written == 0 && ferror(f))) return FS_ACCESS_ERROR;
++    if (written != count || fflush(f) || ferror(f)) return fail();
++    file.wrote = true;
+     return static_cast<int32_t>(written);
+ }
+ 
+@@ -411,7 +501,8 @@ HLE(coreinit, FSGetStat) {
+ }
+ 
+ HLE(coreinit, FSGetStatFile) {
+-    FILE* f = file(arg(c, 2));
++    std::lock_guard<std::mutex> lk(g_fs_mutex);
++    FILE* f = file_locked(arg(c, 2));
+     struct stat st;
+     if (!f || fstat(fileno(f), &st) != 0) { ret(c, FS_NOT_FOUND); return; }
+     fill_stat(arg(c, 3), st);
+@@ -438,7 +529,7 @@ HLE(coreinit, FSReadDir) {
+     if (it == g_dirs.end()) { ret(c, FS_NOT_DIR); return; }
+     struct dirent* de;
+     while ((de = readdir(it->second.d))) {
+-        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
++        if (!strncmp(de->d_name, ".yww-save-", 10) || !strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+         struct stat st;
+         auto path=it->second.path + "/" + de->d_name;
+         auto replacement=mods::content::replacement(it->second.gpath + "/" + de->d_name);
+@@ -476,7 +567,21 @@ HLE(nn_save, SAVEInitSaveDir) {
+     make_parent_dirs(host_path(save_path(arg(c, 0), "x")));
+     ret(c, 0);
+ }
+-HLE(nn_save, SAVEFlushQuota) { ret(c, 0); }
++static int32_t save_quota(uint32_t slot, bool rollback) {
++    std::lock_guard<std::mutex> lk(g_fs_mutex);
++    const auto prefix = save_path(slot, "") + "/";
++    int32_t status = FS_OK;
++    for (auto& [_, file] : g_files) {
++        if (file.pending.empty() || !file.path.starts_with(prefix)) continue;
++        if (rollback) file.failed = true;  // close will discard the entire staged write
++        else if (file.failed || !sync_save(file.f)) {
++            file.failed = true;
++            status = FS_ACCESS_ERROR;
++        }
++    }
++    return status;
++}
++HLE(nn_save, SAVEFlushQuota) { ret(c, save_quota(arg(c, 2), false)); }
+ HLE(nn_save, SAVEOpenFile) {
+     ret(c, open_file(c, "SAVEOpenFile", save_path(arg(c, 2), mem::read_cstr(arg(c, 3))), mem::read_cstr(arg(c, 4)), arg(c, 5)));
+ }
+@@ -484,10 +589,14 @@ HLE(nn_save, SAVEOpenFile) {
+ HLE(nn_save, SAVERemove) {
+     std::error_code ec;
+     std::string hp = host_path(save_path(arg(c, 2), mem::read_cstr(arg(c, 3))));
++    std::lock_guard<std::mutex> lk(g_fs_mutex);
++    for (const auto& [_, file] : g_files) {
++        if (file.target == hp || file.target.starts_with(hp + "/")) { ret(c, FS_ACCESS_ERROR); return; }
++    }
+     auto n = std::filesystem::remove_all(hp, ec);  // (uintmax_t)-1 on error
+     ret(c, ec ? FS_ACCESS_ERROR : n > 0 ? FS_OK : FS_NOT_FOUND);
+ }
+-HLE(nn_save, SAVERollbackQuota) { ret(c, 0); }
++HLE(nn_save, SAVERollbackQuota) { ret(c, save_quota(arg(c, 2), true)); }
+ HLE(nn_save, SAVEGetStat) { ret(c, stat_path(save_path(arg(c, 2), mem::read_cstr(arg(c, 3))), arg(c, 4))); }
+ HLE(nn_save, SAVEOpenDir) {
+     std::string gp = save_path(arg(c, 2), mem::read_cstr(arg(c, 3)));
+@@ -500,6 +609,12 @@ HLE(nn_save, SAVEOpenDir) {
+ #include <vector>
+ 
+ #include "../savestate.h"
++bool fs_save_busy() {
++    std::lock_guard<std::mutex> lk(g_fs_mutex);
++    for (const auto& [_, file] : g_files) if (!file.pending.empty()) return true;
++    return false;
++}
++
+ void fs_ss_save(ss::Writer& w) {
+     std::lock_guard<std::mutex> lk(g_fs_mutex);
+     w.u32(g_next_handle);
+@@ -523,12 +638,20 @@ void fs_ss_save(ss::Writer& w) {
+         w.str(g_dirs[h].gpath);
+         w.u32(g_dirs[h].read);
+     }
++    keys.clear();
++    for (const auto& [client, _] : g_client_cwds) keys.push_back(client);
++    std::sort(keys.begin(), keys.end());
++    w.u32((uint32_t)keys.size());
++    for (auto client : keys) {
++        w.u32(client);
++        w.str(g_client_cwds.at(client));
++    }
+ }
+ 
+ void fs_ss_load(ss::Reader& r) {
+     std::lock_guard<std::mutex> lk(g_fs_mutex);
+     uint32_t next = r.u32();
+-    for (auto& [h, f] : g_files) fclose(f.f);
++    for (auto& [h, f] : g_files) finish_file(f, false);
+     g_files.clear();
+     for (auto& [h, d] : g_dirs) closedir(d.d);
+     g_dirs.clear();
+@@ -539,13 +662,17 @@ void fs_ss_load(ss::Reader& r) {
+         uint64_t pos = r.u64();
+         // reopening must not truncate or create: writers continue in update mode
+         std::string m = mode.find_first_of("wa+") != std::string::npos ? "r+b" : "rb";
+-        FILE* f = fopen(read_path(gp,m).c_str(), m.c_str());
+-        if (!f) {
++        OpenFile reopened{nullptr, gp, m, {}, {}};
++        if (prepare_file(reopened, read_path(gp,m), m) != FS_OK) {
+             LOG("[savestate] cannot reopen %s", gp.c_str());
+             continue;
+         }
+-        host::file_seek(f,pos,SEEK_SET);
+-        g_files[h] = {f, gp, mode};
++        if (host::file_seek(reopened.f,pos,SEEK_SET)) {
++            finish_file(reopened, false);
++            continue;
++        }
++        reopened.mode = mode;
++        g_files.emplace(h, std::move(reopened));
+     }
+     n = r.u32();
+     for (uint32_t i = 0; i < n && r.ok; i++) {
+@@ -558,10 +685,20 @@ void fs_ss_load(ss::Reader& r) {
+         while (od.read < read) {
+             struct dirent* de = readdir(d);
+             if (!de) break;
+-            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
++            if (!strncmp(de->d_name, ".yww-save-", 10) || !strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+             od.read++;
+         }
+         g_dirs[h] = od;
+     }
++    g_client_cwds.clear();
++    // Older file sections end after directory handles. Missing clients default to /vol/content.
++    if (r.ok && !r.at_end()) {
++        const auto count = r.u32();
++        for (uint32_t i = 0; i < count && r.ok; ++i) {
++            const auto client = r.u32();
++            auto cwd = r.str();
++            if (r.ok) g_client_cwds.emplace(client, std::move(cwd));
++        }
++    }
+     g_next_handle = std::max(g_next_handle, next);
+ }
+diff --git a/runtime/src/hle/mp_tasks.cpp b/runtime/src/hle/mp_tasks.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2bc484701d07c391f4c7d85286b8c264788d1f37
+--- /dev/null
++++ b/runtime/src/hle/mp_tasks.cpp
+@@ -0,0 +1,229 @@
++#include "../runtime.h"
++#include <algorithm>
++#include <chrono>
++#include <exception>
++#include <mutex>
++#include <thread>
++
++// ---- coreinit MP task queues (Cemu's 0x50-byte queue / wut's 0x2C-byte task)
++// All queue transitions use one process-wide mutex. This avoids resetting the
++// guest spin lock while a worker dequeues or completes a task (known YWW race).
++static std::mutex g_mp_queue_mutex;
++static constexpr uint32_t MP_Q_INIT = 1, MP_Q_READY = 2, MP_Q_STOPPING = 4,
++                          MP_Q_STOPPED = 8, MP_Q_FINISHED = 16;
++static constexpr uint32_t MP_T_INIT = 1, MP_T_READY = 2, MP_T_RUNNING = 4,
++                          MP_T_FINISHED = 8;
++static bool mp_valid_queue(uint32_t q) { return q && ld32(q) == q; }
++static uint32_t mp_take_locked(uint32_t q) {
++    if (!mp_valid_queue(q) || ld32(q + 4) != MP_Q_READY) return 0;
++    uint32_t next = ld32(q + 0x24), end = ld32(q + 0x30);
++    if (end > ld32(q + 0x3C)) return 0;
++    // After a stop, replay the cursor but skip work already running or done.
++    while (next < end) {
++        const uint32_t task = ld32(ld32(q + 0x38) + 4 * next++);
++        st32(q + 0x24, next);
++        if (task && ld32(task) == task && ld32(task + 4) == q && ld32(task + 8) == MP_T_READY)
++            return task;
++    }
++    return 0;
++}
++static uint32_t mp_take_task(uint32_t q) {
++    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
++    return mp_take_locked(q);
++}
++static bool mp_execute_task(Cpu* c, uint32_t t, uint32_t from_queue = 0) {
++    uint32_t q = 0, fn = 0, a = 0, b = 0;
++    {
++        std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
++        // In the batch API the cursor and READY -> RUNNING must change together.
++        if (from_queue) t = mp_take_locked(from_queue);
++        if (!t || ld32(t) != t || ld32(t + 8) != MP_T_READY) return false;
++        q = ld32(t + 4);
++        if (!mp_valid_queue(q) || ld32(q + 4) == MP_Q_STOPPING ||
++            ld32(q + 4) == MP_Q_STOPPED || ld32(q + 0x0C) == 0) return false;
++        fn = ld32(t + 0x0C);
++        if (!fn) return false;
++        a = ld32(t + 0x10); b = ld32(t + 0x14);
++        st32(q + 0x0C, ld32(q + 0x0C) - 1);
++        st32(q + 0x10, ld32(q + 0x10) + 1);
++        st32(t + 8, MP_T_RUNNING);
++        st32(t + 0x1C, c->core);
++    }
++    const auto started = std::chrono::steady_clock::now();
++    uint32_t value = 0;
++    bool completed = false;
++    std::exception_ptr task_error;
++    try {
++        value = guest_call(c, fn, {a, b});
++        completed = true;
++    } catch (...) {
++        // Preserve the original exception after restoring queue bookkeeping.
++        task_error = std::current_exception();
++    }
++    const auto elapsed = std::chrono::steady_clock::now() - started;
++    {
++        std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
++        st32(t + 0x18, value);
++        st64(t + 0x20, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 16));
++        st32(t + 8, completed ? MP_T_FINISHED : MP_T_READY);
++        // A queue may be reinitialized by the main thread during work.
++        // Only update counters while this task still belongs to that queue.
++        if (mp_valid_queue(q) && ld32(t + 4) == q) {
++            const uint32_t running = ld32(q + 0x10);
++            if (running) st32(q + 0x10, running - 1);
++            if (completed) st32(q + 0x18, ld32(q + 0x18) + 1);
++            else {
++                st32(q + 0x0C, ld32(q + 0x0C) + 1);
++                st32(q + 0x24, 0);
++            }
++            if (ld32(q + 4) == MP_Q_STOPPING && ld32(q + 0x10) == 0)
++                st32(q + 4, MP_Q_STOPPED);
++            if (completed && ld32(q + 0x08) == ld32(q + 0x18))
++                st32(q + 4, MP_Q_FINISHED);
++        }
++    }
++    if (task_error) std::rethrow_exception(task_error);
++    return true;
++}
++HLE(coreinit, OSIsMainCore) { ret(c, c->core == 1 ? 1u : 0u); }
++HLE(coreinit, MPInitTaskQ) {
++    const uint32_t q = arg(c, 0);
++    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
++    if (!q) fatal("[mp] MPInitTaskQ(NULL)");
++    memset(mem::ptr(q), 0, 0x50);
++    st32(q, q);
++    st32(q + 4, MP_Q_INIT);
++    st32(q + 0x38, arg(c, 1));
++    st32(q + 0x3C, arg(c, 2));
++}
++HLE(coreinit, MPStartTaskQ) {
++    const uint32_t q = arg(c, 0);
++    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
++    const bool ok = mp_valid_queue(q) && (ld32(q + 4) == MP_Q_INIT || ld32(q + 4) == MP_Q_STOPPED);
++    if (ok) {
++        // A guest may have explicitly dequeued tasks before MPStopTaskQ.
++        if (ld32(q + 4) == MP_Q_STOPPED) st32(q + 0x24, 0);
++        st32(q + 4, MP_Q_READY);
++    }
++    ret(c, ok ? 1 : 0);
++}
++HLE(coreinit, MPGetTaskQInfo) {
++    const uint32_t q = arg(c, 0), info = arg(c, 1);
++    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
++    if (!info || !mp_valid_queue(q)) { ret(c, 0); return; }
++    st32(info + 0, ld32(q + 4));
++    st32(info + 4, ld32(q + 8));
++    st32(info + 8, ld32(q + 0x0C));
++    st32(info + 12, ld32(q + 0x10));
++    st32(info + 16, ld32(q + 0x18));
++    ret(c, 1);
++}
++HLE(coreinit, MPInitTask) {
++    const uint32_t task = arg(c, 0);
++    if (!task) fatal("[mp] MPInitTask(NULL)");
++    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
++    memset(mem::ptr(task), 0, 0x2C);
++    st32(task, task); st32(task + 8, MP_T_INIT);
++    st32(task + 0x0C, arg(c, 1));
++    st32(task + 0x10, arg(c, 2)); st32(task + 0x14, arg(c, 3));
++    st32(task + 0x1C, 3);  // no core assigned
++}
++HLE(coreinit, MPEnqueTask) {
++    const uint32_t q = arg(c, 0), task = arg(c, 1);
++    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
++    if (!mp_valid_queue(q) || !task || ld32(task) != task ||
++        ld32(task + 8) != MP_T_INIT) { ret(c, 0); return; }
++    const uint32_t state = ld32(q + 4), end = ld32(q + 0x30);
++    if (state != MP_Q_INIT && state != MP_Q_READY && state != MP_Q_STOPPING &&
++        state != MP_Q_STOPPED && state != MP_Q_FINISHED) { ret(c, 0); return; }
++    if (end >= ld32(q + 0x3C) || !ld32(q + 0x38)) { ret(c, 0); return; }
++    st32(task + 4, q); st32(task + 8, MP_T_READY);
++    st32(ld32(q + 0x38) + end * 4, task);
++    st32(q + 0x30, end + 1);
++    st32(q + 8, ld32(q + 8) + 1);
++    st32(q + 0x0C, ld32(q + 0x0C) + 1);
++    if (state == MP_Q_FINISHED) st32(q + 4, MP_Q_READY);
++    ret(c, 1);
++}
++HLE(coreinit, MPDequeTask) { ret(c, mp_take_task(arg(c, 0))); }
++HLE(coreinit, MPDequeTasks) {
++    const uint32_t q = arg(c, 0), out = arg(c, 1), max = arg(c, 2);
++    if (!out) { ret(c, 0); return; }
++    uint32_t count = 0;
++    while (count < max) {
++        const uint32_t t = mp_take_task(q);
++        if (!t) break;
++        st32(out + 4 * count++, t);
++    }
++    ret(c, count);
++}
++HLE(coreinit, MPRunTask) { ret(c, mp_execute_task(c, arg(c, 0)) ? 1 : 0); }
++HLE(coreinit, MPRunTasksFromTaskQ) {
++    const uint32_t q = arg(c, 0), batch = std::max(1u, arg(c, 1));
++    uint32_t n = 0;
++    while (q && mp_execute_task(c, 0, q)) {
++        if (++n % batch == 0) {
++            BlockingScope yield_core;
++            std::this_thread::yield();
++        }
++    }
++    ret(c, n ? 1 : 0);
++}
++HLE(coreinit, MPGetTaskInfo) {
++    const uint32_t t = arg(c, 0), info = arg(c, 1);
++    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
++    if (!t || !info || ld32(t) != t) { ret(c, 0); return; }
++    st32(info, ld32(t + 8));
++    st32(info + 4, ld32(t + 0x18));
++    st32(info + 8, ld32(t + 0x1C));
++    st64(info + 0x0C, ld64(t + 0x20));
++    ret(c, 1);
++}
++HLE(coreinit, MPGetTaskUserData) {
++    const uint32_t t = arg(c, 0);
++    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
++    ret(c, t && ld32(t) == t ? ld32(t + 0x28) : 0);
++}
++HLE(coreinit, MPSetTaskUserData) {
++    const uint32_t t = arg(c, 0);
++    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
++    if (t && ld32(t) == t) st32(t + 0x28, arg(c, 1));
++}
++HLE(coreinit, MPStopTaskQ) {
++    const uint32_t q = arg(c, 0);
++    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
++    const bool ok = mp_valid_queue(q) && ld32(q + 4) == MP_Q_READY;
++    if (ok) st32(q + 4, ld32(q + 0x10) ? MP_Q_STOPPING : MP_Q_STOPPED);
++    ret(c, ok ? 1 : 0);
++}
++HLE(coreinit, MPWaitTaskQ) {
++    const uint32_t q = arg(c, 0), mask = arg(c, 1);
++    if (!mask) { ret(c, 0); return; }
++    for (;;) {
++        {
++            std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
++            if (!mp_valid_queue(q)) { ret(c, 0); return; }
++            if (ld32(q + 4) & mask) { ret(c, 1); return; }
++        }
++        BlockingScope wait;
++        std::this_thread::sleep_for(std::chrono::microseconds(50));
++    }
++}
++HLE(coreinit, MPTermTaskQ) {
++    const uint32_t q = arg(c, 0);
++    {
++        std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
++        if (!mp_valid_queue(q)) { ret(c, 0); return; }
++        if (ld32(q + 4) == MP_Q_READY)
++            st32(q + 4, ld32(q + 0x10) ? MP_Q_STOPPING : MP_Q_STOPPED);
++    }
++    for (;;) {
++        {
++            std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
++            if (!mp_valid_queue(q)) { ret(c, 0); return; }
++            if (ld32(q + 0x10) == 0) { ret(c, 1); return; }
++        }
++        BlockingScope wait;
++        std::this_thread::sleep_for(std::chrono::microseconds(50));
++    }
++}
+diff --git a/runtime/src/hle/system_stubs.cpp b/runtime/src/hle/system_stubs.cpp
+index 07820e61f334c23cb1d6599e2650f435f3953dcd..b5b77a2469bc4a9e5ac22be270f4dfd61a151f7a 100644
+--- a/runtime/src/hle/system_stubs.cpp
++++ b/runtime/src/hle/system_stubs.cpp
+@@ -17,214 +17,6 @@ namespace interp { uint64_t logic_steps(); }
+ static constexpr uint32_t kResultOk = 0;
+ static constexpr uint32_t kResultFail = 0xA0000000;
+ 
+-// ---- coreinit MP task queues (Cemu's 0x50-byte queue / wut's 0x2C-byte task)
+-// All queue transitions use one process-wide mutex. This avoids resetting the
+-// guest spin lock while a worker dequeues or completes a task (known YWW race).
+-static std::mutex g_mp_queue_mutex;
+-static constexpr uint32_t MP_Q_INIT = 1, MP_Q_READY = 2, MP_Q_STOPPING = 4,
+-                          MP_Q_STOPPED = 8, MP_Q_FINISHED = 16;
+-static constexpr uint32_t MP_T_INIT = 1, MP_T_READY = 2, MP_T_RUNNING = 4,
+-                          MP_T_FINISHED = 8;
+-static bool mp_valid_queue(uint32_t q) { return q && ld32(q) == q; }
+-static uint32_t mp_take_task(uint32_t q) {
+-    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+-    if (!mp_valid_queue(q) || ld32(q + 4) != MP_Q_READY) return 0;
+-    uint32_t next = ld32(q + 0x24), end = ld32(q + 0x30);
+-    if (next >= end || end > ld32(q + 0x3C)) return 0;
+-    const uint32_t task = ld32(ld32(q + 0x38) + 4 * next);
+-    st32(q + 0x24, next + 1);
+-    return task;
+-}
+-static bool mp_execute_task(Cpu* c, uint32_t t) {
+-    uint32_t q = 0, fn = 0, a = 0, b = 0;
+-    {
+-        std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+-        if (!t || ld32(t) != t || ld32(t + 8) != MP_T_READY) return false;
+-        q = ld32(t + 4);
+-        if (!mp_valid_queue(q) || ld32(q + 4) == MP_Q_STOPPING ||
+-            ld32(q + 4) == MP_Q_STOPPED || ld32(q + 0x0C) == 0) return false;
+-        fn = ld32(t + 0x0C);
+-        if (!fn) return false;
+-        a = ld32(t + 0x10); b = ld32(t + 0x14);
+-        st32(q + 0x0C, ld32(q + 0x0C) - 1);
+-        st32(q + 0x10, ld32(q + 0x10) + 1);
+-        st32(t + 8, MP_T_RUNNING);
+-        st32(t + 0x1C, c->core);
+-    }
+-    const auto started = std::chrono::steady_clock::now();
+-    uint32_t value = 0;
+-    bool completed = false;
+-    std::exception_ptr task_error;
+-    try {
+-        value = guest_call(c, fn, {a, b});
+-        completed = true;
+-    } catch (...) {
+-        // Preserve the original exception after restoring queue bookkeeping.
+-        task_error = std::current_exception();
+-    }
+-    const auto elapsed = std::chrono::steady_clock::now() - started;
+-    {
+-        std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+-        st32(t + 0x18, value);
+-        st64(t + 0x20, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 16));
+-        st32(t + 8, completed ? MP_T_FINISHED : MP_T_INIT);
+-        // A queue may be reinitialized by the main thread during work.
+-        // Only update counters while this task still belongs to that queue.
+-        if (mp_valid_queue(q) && ld32(t + 4) == q) {
+-            const uint32_t running = ld32(q + 0x10);
+-            if (running) st32(q + 0x10, running - 1);
+-            if (completed) st32(q + 0x18, ld32(q + 0x18) + 1);
+-            else st32(q + 0x0C, ld32(q + 0x0C) + 1);
+-            if (ld32(q + 4) == MP_Q_STOPPING && ld32(q + 0x10) == 0)
+-                st32(q + 4, MP_Q_STOPPED);
+-            if (completed && ld32(q + 0x08) == ld32(q + 0x18))
+-                st32(q + 4, MP_Q_FINISHED);
+-        }
+-    }
+-    if (task_error) std::rethrow_exception(task_error);
+-    return true;
+-}
+-HLE(coreinit, OSIsMainCore) { ret(c, c->core == 1 ? 1u : 0u); }
+-HLE(coreinit, MPInitTaskQ) {
+-    const uint32_t q = arg(c, 0);
+-    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+-    if (!q) fatal("[mp] MPInitTaskQ(NULL)");
+-    memset(mem::ptr(q), 0, 0x50);
+-    st32(q, q);
+-    st32(q + 4, MP_Q_INIT);
+-    st32(q + 0x38, arg(c, 1));
+-    st32(q + 0x3C, arg(c, 2));
+-}
+-HLE(coreinit, MPStartTaskQ) {
+-    const uint32_t q = arg(c, 0);
+-    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+-    const bool ok = mp_valid_queue(q) && (ld32(q + 4) == MP_Q_INIT || ld32(q + 4) == MP_Q_STOPPED);
+-    if (ok) st32(q + 4, MP_Q_READY);
+-    ret(c, ok ? 1 : 0);
+-}
+-HLE(coreinit, MPGetTaskQInfo) {
+-    const uint32_t q = arg(c, 0), info = arg(c, 1);
+-    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+-    if (!info || !mp_valid_queue(q)) { ret(c, 0); return; }
+-    st32(info + 0, ld32(q + 4));
+-    st32(info + 4, ld32(q + 8));
+-    st32(info + 8, ld32(q + 0x0C));
+-    st32(info + 12, ld32(q + 0x10));
+-    st32(info + 16, ld32(q + 0x18));
+-    ret(c, 1);
+-}
+-HLE(coreinit, MPInitTask) {
+-    const uint32_t task = arg(c, 0);
+-    if (!task) fatal("[mp] MPInitTask(NULL)");
+-    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+-    memset(mem::ptr(task), 0, 0x2C);
+-    st32(task, task); st32(task + 8, MP_T_INIT);
+-    st32(task + 0x0C, arg(c, 1));
+-    st32(task + 0x10, arg(c, 2)); st32(task + 0x14, arg(c, 3));
+-    st32(task + 0x1C, 3);  // no core assigned
+-}
+-HLE(coreinit, MPEnqueTask) {
+-    const uint32_t q = arg(c, 0), task = arg(c, 1);
+-    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+-    if (!mp_valid_queue(q) || !task || ld32(task) != task ||
+-        ld32(task + 8) != MP_T_INIT) { ret(c, 0); return; }
+-    const uint32_t state = ld32(q + 4), end = ld32(q + 0x30);
+-    if (state != MP_Q_INIT && state != MP_Q_READY && state != MP_Q_STOPPING &&
+-        state != MP_Q_STOPPED && state != MP_Q_FINISHED) { ret(c, 0); return; }
+-    if (end >= ld32(q + 0x3C) || !ld32(q + 0x38)) { ret(c, 0); return; }
+-    st32(task + 4, q); st32(task + 8, MP_T_READY);
+-    st32(ld32(q + 0x38) + end * 4, task);
+-    st32(q + 0x30, end + 1);
+-    st32(q + 8, ld32(q + 8) + 1);
+-    st32(q + 0x0C, ld32(q + 0x0C) + 1);
+-    if (state == MP_Q_FINISHED) st32(q + 4, MP_Q_READY);
+-    ret(c, 1);
+-}
+-HLE(coreinit, MPDequeTask) { ret(c, mp_take_task(arg(c, 0))); }
+-HLE(coreinit, MPDequeTasks) {
+-    const uint32_t q = arg(c, 0), out = arg(c, 1), max = arg(c, 2);
+-    if (!out) { ret(c, 0); return; }
+-    uint32_t count = 0;
+-    while (count < max) {
+-        const uint32_t t = mp_take_task(q);
+-        if (!t) break;
+-        st32(out + 4 * count++, t);
+-    }
+-    ret(c, count);
+-}
+-HLE(coreinit, MPRunTask) { ret(c, mp_execute_task(c, arg(c, 0)) ? 1 : 0); }
+-HLE(coreinit, MPRunTasksFromTaskQ) {
+-    const uint32_t q = arg(c, 0), batch = std::max(1u, arg(c, 1));
+-    uint32_t n = 0;
+-    for (;;) {
+-        const uint32_t t = mp_take_task(q);
+-        if (!t) break;
+-        if (mp_execute_task(c, t)) ++n;
+-        if (n && n % batch == 0) {
+-            BlockingScope yield_core;
+-            std::this_thread::yield();
+-        }
+-    }
+-    ret(c, n ? 1 : 0);
+-}
+-HLE(coreinit, MPGetTaskInfo) {
+-    const uint32_t t = arg(c, 0), info = arg(c, 1);
+-    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+-    if (!t || !info || ld32(t) != t) { ret(c, 0); return; }
+-    st32(info, ld32(t + 8));
+-    st32(info + 4, ld32(t + 0x18));
+-    st32(info + 8, ld32(t + 0x1C));
+-    st64(info + 0x0C, ld64(t + 0x20));
+-    ret(c, 1);
+-}
+-HLE(coreinit, MPGetTaskUserData) {
+-    const uint32_t t = arg(c, 0);
+-    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+-    ret(c, t && ld32(t) == t ? ld32(t + 0x28) : 0);
+-}
+-HLE(coreinit, MPSetTaskUserData) {
+-    const uint32_t t = arg(c, 0);
+-    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+-    if (t && ld32(t) == t) st32(t + 0x28, arg(c, 1));
+-}
+-HLE(coreinit, MPStopTaskQ) {
+-    const uint32_t q = arg(c, 0);
+-    std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+-    const bool ok = mp_valid_queue(q) && ld32(q + 4) == MP_Q_READY;
+-    if (ok) st32(q + 4, ld32(q + 0x10) ? MP_Q_STOPPING : MP_Q_STOPPED);
+-    ret(c, ok ? 1 : 0);
+-}
+-HLE(coreinit, MPWaitTaskQ) {
+-    const uint32_t q = arg(c, 0), mask = arg(c, 1);
+-    if (!mask) { ret(c, 0); return; }
+-    for (;;) {
+-        {
+-            std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+-            if (!mp_valid_queue(q)) { ret(c, 0); return; }
+-            if (ld32(q + 4) & mask) { ret(c, 1); return; }
+-        }
+-        BlockingScope wait;
+-        std::this_thread::sleep_for(std::chrono::microseconds(50));
+-    }
+-}
+-HLE(coreinit, MPTermTaskQ) {
+-    const uint32_t q = arg(c, 0);
+-    {
+-        std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+-        if (!mp_valid_queue(q)) { ret(c, 0); return; }
+-        if (ld32(q + 4) == MP_Q_READY)
+-            st32(q + 4, ld32(q + 0x10) ? MP_Q_STOPPING : MP_Q_STOPPED);
+-    }
+-    for (;;) {
+-        {
+-            std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+-            if (!mp_valid_queue(q)) { ret(c, 0); return; }
+-            if (ld32(q + 0x10) == 0) { ret(c, 1); return; }
+-        }
+-        BlockingScope wait;
+-        std::this_thread::sleep_for(std::chrono::microseconds(50));
+-    }
+-}
+ // ---- nn_ac (network access): offline console semantics
+ // Smash4PC writes the "not connected" status (0xFFFFFFFF) so a title takes its offline
+ // path instead of treating a zeroed status as a live connection.
+diff --git a/runtime/src/overlay/overlay.cpp b/runtime/src/overlay/overlay.cpp
+index 0c0c3a2159cd83412c33b9113054847f9d955278..f0b6eae6031eddfa90d09260efdbf36143193680 100644
+--- a/runtime/src/overlay/overlay.cpp
++++ b/runtime/src/overlay/overlay.cpp
+@@ -58,6 +58,11 @@ using clock = std::chrono::steady_clock;
+ double now_s() { return std::chrono::duration<double>(clock::now().time_since_epoch()).count(); }
+ 
+ std::atomic<bool> g_open{false};
++// A game launcher may opt out of all host UI while keeping the guest HUD and input.
++const bool g_game_ui_only = [] {
++    const char* value = std::getenv("WWHD_GAME_UI_ONLY");
++    return value && std::strcmp(value, "1") == 0;
++}();
+ std::atomic<bool> g_perf{false};
+ std::atomic<float> g_density{1.0f};
+ std::atomic<bool> g_wait_release{false};  // just closed: the game sees no buttons until all are released
+@@ -1487,6 +1492,7 @@ void settings_window() {
+ // ---------------------------------------------------------------- API
+ bool is_open() { return g_open.load(std::memory_order_relaxed); }
+ void set_open(bool open) {
++    if (g_game_ui_only) return;
+     if (g_open.exchange(open) == open) return;
+     for (auto& k : g_held_keys) k = false;
+     input::release_keys();  // keys held now belong to the menu (opening) or are not stuck in the game (closing)
+@@ -1501,12 +1507,13 @@ bool blocks_input() { return captures() || g_wait_release.load(std::memory_order
+ bool captures() { return is_open(); }
+ bool perf_shown() { return g_perf.load(std::memory_order_relaxed); }
+ void set_perf_shown(bool on) {
++    if (g_game_ui_only) return;
+     g_perf = on;
+     hostui::post([on] { hostui::set("perfOverlay", on ? "1" : "0"); });
+ }
+ 
+ bool key(int code, bool down, bool repeat, int mods) {
+-    if (g_no_host_keys) return false;
++    if (g_game_ui_only || g_no_host_keys) return false;
+ #ifdef __APPLE__
+     // Cmd+, (the macOS settings shortcut; the AppKit host gets it as the app menu's Settings... item)
+     if (code == kVK_ANSI_Comma && (mods & kSuper) && !g_capturing_keys.load()) {
+@@ -1559,7 +1566,8 @@ ImDrawData* frame(float pw, float ph, void (*renderer_init)()) {
+     if (!prefs_read) {
+         prefs_read = true;
+         std::string v;
+-        if (hostui::get("perfOverlay", v)) g_perf = v == "1";
++        if (g_game_ui_only) LOG("[overlay] game UI only");
++        else if (hostui::get("perfOverlay", v)) g_perf = v == "1";
+         // the saved controller choice (WWHD_PRO_CONTROLLER wins); it also hides or shows the GamePad screen
+         if (!getenv("WWHD_PRO_CONTROLLER") && hostui::get("proController", v))
+             hostui::post([pro = v == "1"] { hostui::set_pro_controller(pro); });
+@@ -1568,6 +1576,7 @@ ImDrawData* frame(float pw, float ph, void (*renderer_init)()) {
+         // the saved gyro settings (WWHD_GYRO overrides the source)
+         hostui::post([] { load_gyro(); });
+     }
++    if (g_game_ui_only) return nullptr;
+     if (!test.done && render::frame_count() + 1 >= test.at) {
+         test.done = true;
+         if (test.tab >= 0) U.select_tab = U.tab = test.tab;
+diff --git a/runtime/src/platform/input_sdl.cpp b/runtime/src/platform/input_sdl.cpp
+index 1f7a79c4362442dc278202576c00c7371019d8b2..7f1ea1860dff07c282a6aacf9461562bc33b6e1e 100644
+--- a/runtime/src/platform/input_sdl.cpp
++++ b/runtime/src/platform/input_sdl.cpp
+@@ -1,3 +1,4 @@
++#include <cstring>
+ // SDL3 keyboard/gamepad input. Stable key IDs preserve existing controls.json mappings.
+ #include "input_sdl.h"
+ #include "keycodes.h"
+@@ -371,9 +372,11 @@ void handle_event(const SDL_Event& event){
+  if(event.type==SDL_EVENT_WINDOW_FOCUS_LOST)release_keys();
+  if(getenv("WWHD_NO_HOST_INPUT")&&!test_event(event))return;
+  if(overlay_event(event)||test_event(event))return;  // posted test keys reach only the overlay
++ const char* only = std::getenv("WWHD_GAME_UI_ONLY");
++ const bool gameOnly = only && std::strcmp(only, "1") == 0;
+  // Save states belong to the game window, not auxiliary controls/text windows.
+  if((event.type==SDL_EVENT_KEY_DOWN||event.type==SDL_EVENT_KEY_UP) &&
+-    g_prompt_window && event.key.windowID==SDL_GetWindowID(g_prompt_window) &&
++    !gameOnly && g_prompt_window && event.key.windowID==SDL_GetWindowID(g_prompt_window) &&
+     event.key.scancode>=SDL_SCANCODE_F1 && event.key.scancode<=SDL_SCANCODE_F5){
+   if(event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat){
+    const int slot=int(event.key.scancode-SDL_SCANCODE_F1)+1;
+@@ -392,7 +395,7 @@ void handle_event(const SDL_Event& event){
+    case SDL_SCANCODE_8: action='8';break; case SDL_SCANCODE_6: action='6';break; default:break;
+   }
+   const bool activate=event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat;
+-  if(action && gfxvk::graphics_hotkey(action,activate)){if(activate)hostui::graphics_changed();return;}
++  if(!gameOnly && action && gfxvk::graphics_hotkey(action,activate)){if(activate)hostui::graphics_changed();return;}
+  }
+  #ifdef __ANDROID__
+  // phones: the controller is the GamePad. Keys don't reach the game: controllers such as the
+diff --git a/runtime/src/savestate.cpp b/runtime/src/savestate.cpp
+index a93257982b599c35d5f892e4d517c6725d90a745..a8a3b203ad725a3b88beb1f131b4caed279a6ecb 100644
+--- a/runtime/src/savestate.cpp
++++ b/runtime/src/savestate.cpp
+@@ -65,6 +65,7 @@ void threads_ss_targets(ss::Reader r);
+ void mem_ss_save(ss::Writer& w);
+ bool mem_ss_check(ss::Reader r, std::string& why);
+ void mem_ss_load(ss::Reader& r);
++bool fs_save_busy();
+ void fs_ss_save(ss::Writer& w);
+ void fs_ss_load(ss::Reader& r);
+ void ax_ss_save(ss::Writer& w);
+@@ -488,7 +489,8 @@ bool do_save(int slot) {
+     }
+     gx2_ss_drain();
+     Writer threads_w;
+-    if (!threads_ss_save(threads_w, why)) {
++    if (fs_save_busy()) why = "save file update in progress";
++    if (!why.empty() || !threads_ss_save(threads_w, why)) {
+         threads::thaw();
+         if (++g_attempts < 30) return false;
+         if (!is_auto(slot)) message("Slot %d: not saved (%s)", slot, why.c_str());
+@@ -571,6 +573,12 @@ bool do_load(const std::shared_ptr<Snapshot>& s) {
+         return true;
+     }
+     gx2_ss_drain();
++    if (fs_save_busy()) {
++        threads::thaw();
++        if (++g_attempts < 30) return false;
++        message("%s: save file update in progress", slot_label(s->slot).c_str());
++        return true;
++    }
+     g_check = s.get();
+     bool ok = check_allocs(s->section(kSecAllocs), why) && check_dispatch(s->section(kSecDispatch), why) &&
+               mem_ss_check(s->section(kSecHeaps), why) && ax_ss_check(s->section(kSecAudio), why) &&
+diff --git a/runtime/tools/input_sdl_test.cpp b/runtime/tools/input_sdl_test.cpp
+index d98fc6e3a85e5aa763c9f6178ea6a6045b240f33..f51ef5325ef77b74e2639de57afff31a2d4fa534 100644
+--- a/runtime/tools/input_sdl_test.cpp
++++ b/runtime/tools/input_sdl_test.cpp
+@@ -66,6 +66,10 @@ int main(){
+   stateKey(slot,SDL_KMOD_RSHIFT);assert(savedSlot==slot&&saveRequests==2*slot);
+  }
+  const int saves=saveRequests,loads=loadRequests;
++ SDL_setenv_unsafe("WWHD_GAME_UI_ONLY","1",1);
++ stateKey(2,SDL_KMOD_LSHIFT);stateKey(3,SDL_KMOD_NONE);
++ assert(saveRequests==saves&&loadRequests==loads);
++ SDL_unsetenv_unsafe("WWHD_GAME_UI_ONLY");
+  stateKey(1,SDL_KMOD_LSHIFT,true);stateKey(1,SDL_KMOD_NONE,false,controls);
+  stateKey(1,SDL_KMOD_LSHIFT,false,nullptr,SDL_EVENT_KEY_UP);
+  stateKey(6,SDL_KMOD_NONE);input::set_prompt_window(nullptr);stateKey(1,SDL_KMOD_NONE);
+diff --git a/runtime/tools/mod_content_fs_test.cpp b/runtime/tools/mod_content_fs_test.cpp
+index 13dade8d0ed53c5459c974ae2626621018411865..a877346bc15383aa0f46b6537bfeb75dd4f0eb43 100644
+--- a/runtime/tools/mod_content_fs_test.cpp
++++ b/runtime/tools/mod_content_fs_test.cpp
+@@ -3,6 +3,15 @@
+ #include "savestate.h"
+ #include "mods/content.h"
+ #include <array>
++#include <atomic>
++#include <thread>
++#include <barrier>
++#ifdef __linux__
++#include <csignal>
++#include <sys/resource.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#endif
+ #include <cassert>
+ #include <chrono>
+ #include <filesystem>
+@@ -26,7 +35,18 @@ void write_cstr(uint32_t ea,const std::string& s,uint32_t max){if(max){auto n=st
+ }
+ namespace threads {void block_begin(){}void block_end(){}}
+ namespace wwatch {void host_write_begin(uint32_t,uint32_t){}void host_write_end(uint32_t,uint32_t){}}
+-uint32_t guest_call(Cpu*,uint32_t,std::initializer_list<uint32_t>){return 0;}bool os_send_message(uint32_t,const std::array<uint32_t,4>&,uint32_t){return true;}
++[[noreturn]] void fatal(const char*,...){std::abort();}
++static std::atomic<int> calls[3];
++static std::barrier pause_at_callback(2);
++uint32_t guest_call(Cpu*,uint32_t fn,std::initializer_list<uint32_t>){
++    ++calls[fn];
++    if(fn==2) {
++        pause_at_callback.arrive_and_wait();
++        pause_at_callback.arrive_and_wait();
++    }
++    return 0;
++}
++bool os_send_message(uint32_t,const std::array<uint32_t,4>&,uint32_t){return true;}
+ void fs_ss_save(ss::Writer&);void fs_ss_load(ss::Reader&);
+ int32_t call(const char* name,std::initializer_list<uint32_t> args){
+  Cpu c{};
+@@ -47,6 +67,124 @@ uint32_t open(const std::string& path,const std::string& mode="rb"){
+ std::string read(uint32_t handle,uint32_t count){auto n=call("coreinit:FSReadFile",{0,0,base+8192,1,count,handle,0});assert(n>=0);return {reinterpret_cast<char*>(mem::ptr(base+8192)),size_t(n)};}
+ void close(uint32_t handle){assert(call("coreinit:FSCloseFile",{0,0,handle})==0);}
+ std::string text(const fs::path& p){std::ifstream in(p);return {std::istreambuf_iterator<char>(in),{}};}
++bool fs_save_busy();
++static void check_queue() {
++    constexpr uint32_t q=base+0x6000, t=base+0x6100, buf=base+0x6200, info=base+0x6300;
++    auto setup=[&](bool pause){
++        calls[1]=calls[2]=0;
++        call("coreinit:MPInitTaskQ",{q,buf,4});
++        for(unsigned i=0;i<2;i++){
++            call("coreinit:MPInitTask",{t+i*64, pause && i==0 ? 2u : 1u,0,0});
++            assert(call("coreinit:MPEnqueTask",{q,t+i*64})==1);
++        }
++        assert(call("coreinit:MPStartTaskQ",{q})==1);
++    };
++    auto resume=[&]{
++        assert(call("coreinit:MPStartTaskQ",{q})==1);
++        assert(call("coreinit:MPRunTasksFromTaskQ",{q,1})==1);
++        assert(call("coreinit:MPGetTaskQInfo",{q,info})==1);
++        assert(ld32(info)==16 && ld32(info+4)==2 && !ld32(info+8) && !ld32(info+12) && ld32(info+16)==2);
++        assert(call("coreinit:MPRunTasksFromTaskQ",{q,1})==0);
++    };
++    setup(false);
++    assert(call("coreinit:MPDequeTask",{q})==int32_t(t));
++    assert(call("coreinit:MPStopTaskQ",{q})==1);
++    assert(call("coreinit:MPRunTask",{t})==0);
++    resume();
++    assert(calls[1]==2);
++    setup(true);
++    std::thread worker([&]{assert(call("coreinit:MPRunTasksFromTaskQ",{q,1})==1);});
++    pause_at_callback.arrive_and_wait();
++    assert(call("coreinit:MPStopTaskQ",{q})==1);
++    assert(call("coreinit:MPGetTaskQInfo",{q,info})==1);
++    assert(ld32(info)==4 && ld32(info+12)==1);
++    pause_at_callback.arrive_and_wait();
++    worker.join();
++    resume();
++    assert(calls[1]==1 && calls[2]==1);
++}
++
++static void check_save(const fs::path& root) {
++    const auto path=root/"save/user/fixture.bin";
++    const std::string old(24576,'S'), next(old.size(),'N');
++    std::ofstream(path,std::ios::binary)<<old;
++    auto start=[]{
++        mem::write_cstr(base,"fixture.bin",128);
++        mem::write_cstr(base+1024,"w",8);
++        assert(call("nn_save:SAVEOpenFile",{0,0,1,base,base+1024,base+1100,0})==0);
++        assert(fs_save_busy());
++        return ld32(base+1100);
++    };
++    auto put=[](uint32_t h){
++        return call("coreinit:FSWriteFileWithPos",{0,0,base+8192,1,24576,0,h,0,0});
++    };
++    memcpy(mem::ptr(base+8192),next.data(),next.size());
++    auto h=start();
++    assert(text(path)==old);
++    assert(call("coreinit:FSCloseFile",{0,0,h})<0 && text(path)==old);
++    h=start();
++    assert(put(h)==24576 && text(path)==old);
++    assert(call("nn_save:SAVERollbackQuota",{0,0,1,0})==0);
++    assert(call("coreinit:FSCloseFile",{0,0,h})<0 && text(path)==old);
++#ifdef __linux__
++    for(unsigned limit : {0u,4096u}) {
++        h=start();
++        rlimit prev{};
++        assert(getrlimit(RLIMIT_FSIZE,&prev)==0);
++        rlimit capped{limit,prev.rlim_max};
++        auto handler=std::signal(SIGXFSZ,SIG_IGN);
++        assert(setrlimit(RLIMIT_FSIZE,&capped)==0);
++        assert(put(h)<0);
++        assert(call("coreinit:FSCloseFile",{0,0,h})<0);
++        assert(setrlimit(RLIMIT_FSIZE,&prev)==0);
++        std::signal(SIGXFSZ,handler);
++        assert(text(path)==old && !fs_save_busy());
++    }
++    auto child=fork();
++    assert(child>=0);
++    if(!child) _exit(put(start())==24576 ? 0 : 1);
++    int result=0;
++    assert(waitpid(child,&result,0)==child && WIFEXITED(result) && WEXITSTATUS(result)==0);
++    assert(text(path)==old);
++#endif
++    h=start();
++    assert(put(h)==24576);
++    assert(call("nn_save:SAVEFlushQuota",{0,0,1,0})==0);
++    close(h);
++    assert(!fs_save_busy() && text(path)==next);
++    h=open("/vol/save/user/fixture.bin");
++    assert(read(h,24576)==next);
++    close(h);
++    constexpr uint32_t client=base+0x5000;
++    call("coreinit:FSAddClient",{client,0});
++    auto cwd=[](const char* value) {
++        mem::write_cstr(base,value,512);
++        assert(call("coreinit:FSChangeDir",{client,0,base,0})==0);
++    };
++    cwd("/vol/content/res");
++    ss::Writer w;
++    fs_ss_save(w);
++    cwd("/vol/content");
++    ss::Reader r(w.b.data(),w.b.size());
++    fs_ss_load(r);
++    assert(r.ok && r.at_end());
++    assert(call("coreinit:FSGetCwd",{client,0,base,512,0})==0);
++    assert(mem::read_cstr(base)=="/vol/content/res");
++    ss::Reader legacy(w.b.data(),12); // next handle and two empty handle sets
++    fs_ss_load(legacy);
++    assert(legacy.ok && legacy.at_end());
++    assert(call("coreinit:FSGetCwd",{client,0,base,512,0})==0);
++    assert(mem::read_cstr(base)=="/vol/content");
++    for(int i=0;i<32;++i) {
++        h=open("/vol/save/user/fixture.bin");
++        std::thread query([h]{
++            int rc=call("coreinit:FSGetStatFile",{0,0,h,base+2048,0});
++            assert(rc==0 || rc==-6);
++        });
++        close(h);
++        query.join();
++    }
++}
+ int main(int argc,char** argv){
+  assert(argc==2);bool on=std::string(argv[1])=="on";assert(on||std::string(argv[1])=="off");
+  auto address=mem::ptr(base);constexpr size_t memory_size=65536;
+@@ -98,6 +236,9 @@ int main(int argc,char** argv){
+  mem::write_cstr(base,"/vol/content/res/Object",1024);assert(call("coreinit:FSOpenDir",{0,0,base,base+1100,0})==0);auto dir=ld32(base+1100);bool found=false;
+  while(call("coreinit:FSReadDir",{0,0,dir,base+2048,0})==0){if(mem::read_cstr(base+2048+0x64)=="model.arc"){found=true;assert(ld32(base+2048+0x10)==strlen(expected));}}
+  assert(found);assert(call("coreinit:FSCloseDir",{0,0,dir})==0);
++ check_save(root);
++ check_queue();
++ std::cout<<"atomic save, cwd, concurrent stat and MP restart passed\n";
+  assert(text(original)=="original"&&text(replacement)=="replacement bytes");fs::remove_all(root);
+ #ifdef _WIN32
+  VirtualFree(memory,0,MEM_RELEASE);
