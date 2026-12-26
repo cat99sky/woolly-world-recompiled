@@ -1,6 +1,6 @@
 # Woolly World runtime fixes
 
-Patches 01 through 06 contain the six source changes from [runtime PR #9](https://github.com/cat99sky/twilight-princess-hd-recomp/pull/9), including their C++ tests and Vulkan checks. The starting point is the [JP v32 map timing revision](https://github.com/cat99sky/twilight-princess-hd-recomp/tree/2b1a6adba01279d7b0b6e174242db3a117c978e3). Patches 07 and 08 build on that shared revision and live in this repository.
+Patches 01 through 06 contain the six source changes from [runtime PR #9](https://github.com/cat99sky/twilight-princess-hd-recomp/pull/9), including their C++ tests and Vulkan checks. The starting point is the [JP v32 map timing revision](https://github.com/cat99sky/twilight-princess-hd-recomp/tree/2b1a6adba01279d7b0b6e174242db3a117c978e3). Patches 07 through 09 build on that shared revision and live in this repository.
 
 | Patch in application order | Runtime commit | What to review |
 | --- | --- | --- |
@@ -12,6 +12,7 @@ Patches 01 through 06 contain the six source changes from [runtime PR #9](https:
 | [06 · Geometry and primitives](06-geometry-and-primitives.patch) | [6610565](https://github.com/cat99sky/twilight-princess-hd-recomp/commit/661056590dcab025df91ca8366575f6b21c9dc20) | Handle geometry shader stream output, cuts, restart boundaries and complete primitive counts. |
 | [07 - Geometry rasterization and async exports](07-geometry-raster-and-async.patch) | Standalone | Link ES, GS and PS. Publish variable-length exports on demand in submission order. |
 | [08 - Vulkan warmup](08-vulkan-pacing.patch) | Standalone | Replay JP v32 pipeline state, compile in the background and reuse the results on matching draws. |
+| [09 - Particle pipeline warmup](09-particle-pipeline-warmup.patch) | Standalone | Read checked blocks from the player's particle archive and precompile ten additional Vulkan pipelines. |
 
 ## Verify or inspect
 
@@ -31,7 +32,7 @@ git -C "$review" diff --cached --stat
 git -C "$review" write-tree
 ```
 
-The complete series produces tree `39e46328858ff1c94f04b23958bcaae2b027b150`. See the [build guide](../docs/BUILD.md) for the no-game build and the [renderer regression guide](https://github.com/cat99sky/twilight-princess-hd-recomp/blob/661056590dcab025df91ca8366575f6b21c9dc20/docs/yww-vulkan-regression.md) for coverage. Patch 07 extends the vendored Cemu Latte translator and follows [Cemu's Vulkan stage layout](https://github.com/cemu-project/Cemu/blob/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.cpp). Raster draws use descriptor sets 0, 1 and 2 for export, pixel and geometry shaders respectively. When a draw requests both outputs, a separate storage-buffer pass captures stream data. The runtime tracks the guest cursors and fences locally.
+The complete series produces tree `ec515c898f9a1218911a5872f84eb37693ad0cbd`. See the [build guide](../docs/BUILD.md) for the no-game build and the [renderer regression guide](https://github.com/cat99sky/twilight-princess-hd-recomp/blob/661056590dcab025df91ca8366575f6b21c9dc20/docs/yww-vulkan-regression.md) for coverage. Patch 07 extends the vendored Cemu Latte translator and follows [Cemu's Vulkan stage layout](https://github.com/cemu-project/Cemu/blob/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.cpp). Raster draws use descriptor sets 0, 1 and 2 for export, pixel and geometry shaders respectively. When a draw requests both outputs, a separate storage-buffer pass captures stream data. The runtime tracks the guest cursors and fences locally.
 
 Patch 08 follows Cemu's [stable pipeline replay](https://github.com/cemu-project/Cemu/blob/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.cpp) and [background compilation](https://github.com/cemu-project/Cemu/blob/c9f3f1b43562e819a393f1cc92ce877484aeb368/src/Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.cpp). It uses the runtime's vendored Cemu Latte translator, SPIR-V cache and normal Vulkan pipeline builder. The scheduler and the JP v32 state table are specific to this port. See [frame pacing](../docs/FRAME_PACING.md) for coverage and limitations.
 

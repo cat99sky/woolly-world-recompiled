@@ -17,9 +17,16 @@ REMOTE = "https://github.com/cat99sky/twilight-princess-hd-recomp.git"
 PATCH_DIR = ROOT / "runtime-patches"
 PATCH_BASE = "2b1a6adba01279d7b0b6e174242db3a117c978e3"
 REVISION = "661056590dcab025df91ca8366575f6b21c9dc20"
-LOCAL_PATCHES = ("07-geometry-raster-and-async.patch", "08-vulkan-pacing.patch")
-RUNTIME_TREE = "39e46328858ff1c94f04b23958bcaae2b027b150"
-PREVIOUS_TREE = "7760c12a5093ebb3fd0864786b1502639d97ba80"
+LOCAL_PATCHES = (
+    "07-geometry-raster-and-async.patch",
+    "08-vulkan-pacing.patch",
+    "09-particle-pipeline-warmup.patch",
+)
+RUNTIME_TREE = "ec515c898f9a1218911a5872f84eb37693ad0cbd"
+PREVIOUS_TREES = (
+    "39e46328858ff1c94f04b23958bcaae2b027b150",
+    "7760c12a5093ebb3fd0864786b1502639d97ba80",
+)
 PREVIOUS_REVISION = "e08a2e8e3544a864e13ee29dd899c2245846844b"
 LEGACY_REVISIONS = (
     "7550439c0092dac7a458b5bd7f341626fe4424fb",
@@ -84,7 +91,7 @@ def fetch_runtime():
             if meta.split() == [RUNTIME_TREE, REVISION]:
                 print(f"Runtime tree {RUNTIME_TREE}", flush=True)
                 return
-            if meta.split() == [PREVIOUS_TREE, REVISION]:
+            if any(meta.split() == [tree, REVISION] for tree in PREVIOUS_TREES):
                 apply_local_patches(git)
                 print(f"Runtime tree {RUNTIME_TREE}", flush=True)
                 return
