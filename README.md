@@ -16,11 +16,11 @@ python3 yww.py run "/path/to/extracted-game"
 
 After updating the driver, run the build command again before playing. The default save directory stays the same.
 
-World 1-1 completion, a cold save reload into 1-2 and a world 1-4 room transition have been reported on the development runtime. The public build wrapper needs an independent full-game build and playthrough. See [compatibility and reporting](docs/COMPATIBILITY.md) for the exact scope. This profile starts with the 60 Hz configuration and 1× internal resolution. Set `WWHD_RES_SCALE=3` for the 2160-line internal rendering target.
+World 1-1 completion, a cold save reload into 1-2 and a world 1-4 room transition have been reported on the development runtime. A SteamOS regression run covers the opening and part of 1-1. A full playthrough is still pending. See [compatibility and reporting](docs/COMPATIBILITY.md) for the exact scope. This profile starts with the 60 Hz configuration and 1× internal resolution. Set `WWHD_RES_SCALE=3` for the 2160-line internal rendering target.
 
 ## Runtime and credits
 
-Review the [seven runtime patches](runtime-patches/README.md) for the save, task queue and Vulkan fixes. Run `python3 yww.py check-patches` to reproduce the pinned source tree without game data. Normal builds fetch the first six fixes from the shared runtime, apply patch 07 locally and verify the resulting source tree.
+Review the [eight runtime patches](runtime-patches/README.md) for the save, task queue and Vulkan fixes. Run `python3 yww.py check-patches` to reproduce the pinned source tree without game data. Normal builds fetch the first six fixes from the shared runtime, apply patches 07 and 08 locally and verify the resulting source tree.
 
 The driver fetches [the Yoshi-specific runtime revision](https://github.com/cat99sky/twilight-princess-hd-recomp/tree/661056590dcab025df91ca8366575f6b21c9dc20). It includes the Yoshi title fixes, the PowerPC translator, GPU backend and controller support. The revision stays pinned so that two builds start from the same source. [AsadSi's Twilight Princess HD port](https://github.com/AsadSi/twilight-princess-hd-recomp) and [ZeldaWWHDRecomp](https://github.com/ZeldaWWHDRecomp/ZeldaWWHDRecomp) supplied the shared foundation. See the runtime's [credits](https://github.com/cat99sky/twilight-princess-hd-recomp/blob/661056590dcab025df91ca8366575f6b21c9dc20/CREDITS.md) and its third-party notices for individual contributions.
 

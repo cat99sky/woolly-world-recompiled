@@ -9,6 +9,8 @@
 !/README.md
 !/yww.py
 !/test_yww.py
+!/check_pacing.py
 !/docs/
 !/docs/BUILD.md
 !/docs/COMPATIBILITY.md
+!/docs/FRAME_PACING.md

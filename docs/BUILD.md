@@ -18,7 +18,7 @@ The original SteamOS development builds used a Fedora build environment. The gam
 ## What each command does
 
 1. `python3 yww.py verify GAME` checks the executable's SHA-256 and the presence of the content directory. This is an executable revision check. Missing or damaged files inside the content tree can still cause errors.
-2. `python3 yww.py fetch` fetches the pinned public runtime into `.build/runtime/`. The driver applies the standalone geometry patch in a temporary Git index, verifies the tree and checks it out as a detached local commit. The commit ID may vary between machines. The source tree and build marker are pinned. Subsequent builds reuse that checkout offline. A clean detached checkout of the previous pin upgrades on the next build or fetch. Local edits and unrelated revisions stop the upgrade.
+2. `python3 yww.py fetch` fetches the pinned public runtime into `.build/runtime/`. The driver applies the standalone geometry and Vulkan warmup patches in a temporary Git index, verifies the tree and checks it out as a detached local commit. The commit ID may vary between machines. The source tree and build marker are pinned. Subsequent builds reuse that checkout offline. A clean detached checkout of the previous pin upgrades on the next build or fetch. Local edits and unrelated revisions stop the upgrade.
 3. `python3 yww.py build GAME` performs both checks and recompiles the local executable. It stages the translator without the Zelda-specific hooks. The runtime contains weak stand-ins for Zelda-only linkage. The game executable is `.build/jp-v32/cmake/wwhd`; the filename is inherited from upstream.
 4. `python3 yww.py run GAME` verifies the input again, sets the RPX name and Pro Controller mode, and starts the locally built binary. Saves default to `$XDG_DATA_HOME/woolly-world-recompiled/save` or `~/.local/share/woolly-world-recompiled/save`. For a separate save, append `--save /path/to/test/save`.
 
@@ -49,6 +49,6 @@ This exercises the patched renderer using software Vulkan. The title-specific tr
 
 ## Reviewing runtime changes
 
-Run `python3 yww.py check-patches` with Git and network access. The command fetches the base and pinned commits into a temporary bare repository, applies the [source patches](../runtime-patches/README.md) to its index and checks two Git trees. Patches 01 through 06 must reproduce the shared revision. Patch 07 must then produce the standalone tree pinned in `yww.py`. This checks file contents, paths and modes. It leaves the build checkout and saves alone. Run `python3 test_yww.py` for offline driver tests.
+Run `python3 yww.py check-patches` with Git and network access. The command fetches the base and pinned commits into a temporary bare repository, applies the [source patches](../runtime-patches/README.md) to its index and checks two Git trees. Patches 01 through 06 must reproduce the shared revision. Patches 07 and 08 must then produce the standalone tree pinned in `yww.py`. This checks file contents, paths and modes. It leaves the build checkout and saves alone. Run `python3 test_yww.py` for offline driver tests.
 
 Keep the patches, base and runtime pin in sync when updating the shared runtime. Preserve its license and attribution. The normal build already includes the fixes, so applying the patches to `.build/runtime` a second time would fail.

@@ -1,4 +1,6 @@
 """Driver tests using only temporary data and a local Git remote."""
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import subprocess
@@ -6,7 +8,29 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import check_pacing
 import yww
+
+
+class PacingTests(unittest.TestCase):
+    def test_include_outliers_and_reject_incomplete_logs(self):
+        numbers = [*range(490, 541), *range(6601, 9001)]
+        times = {518: 6373.7, 6617: 35.6, 6618: 39.1, 6957: 89.0, 7500: 42.0}
+        trace = "".join(f"[gx2] slow swap {n}: {times.get(n, 16.7)} ms\n" for n in numbers)
+        with redirect_stdout(StringIO()) as output:
+            check_pacing.report(trace)
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                check_pacing.report(trace + trace)
+            with self.assertRaisesRegex(ValueError, "Missing swap 9000"):
+                check_pacing.report(trace.rsplit("\n", 2)[0])
+            with self.assertRaisesRegex(ValueError, "diagnostics"):
+                check_pacing.report(trace + "[vulkan shader key] VIOLATION")
+        result = output.getvalue()
+        self.assertIn("6373.7 ms at swap 518", result)
+        self.assertIn("Swap 6617 took 35.6 ms", result)
+        self.assertIn("Swap 6957 took 89.0 ms", result)
+        self.assertIn("Peak within five swaps 39.1 ms at 6618", result)
+        self.assertIn("4 swaps above 24 ms", result)
 
 
 class DriverTests(unittest.TestCase):
@@ -127,6 +151,24 @@ class DriverTests(unittest.TestCase):
                     yww.fetch_runtime()
                     self.assertEqual(tracked.read_text(), "standalone\n")
                     yww.fetch_runtime()
+                    (repo / "file").write_text("prewarm\n")
+                    git("commit", "-qam", "prewarm")
+                    next_tree = git("rev-parse", "HEAD^{tree}").decode().strip()
+                    (self.root / "3.patch").write_bytes(git("diff", "HEAD^", "HEAD"))
+                    with patch.multiple(yww, LOCAL_PATCHES=("2.patch", "3.patch"),
+                                        RUNTIME_TREE=next_tree, PREVIOUS_TREE=tree):
+                        with patch.object(yww, "PREVIOUS_TREE", "0" * 40):
+                            with self.assertRaisesRegex(ValueError, "Unexpected runtime"):
+                                yww.fetch_runtime()
+                        tracked.write_text("custom build")
+                        with self.assertRaisesRegex(ValueError, "clean"):
+                            yww.fetch_runtime()
+                        self.assertEqual(tracked.read_text(), "custom build")
+                        tracked.write_text("standalone\n")
+                        yww.fetch_runtime()
+                        self.assertEqual(tracked.read_text(), "prewarm\n")
+                        yww.fetch_runtime()
+                    (self.root / "3.patch").unlink()
                     tracked.write_text("local edit")
                     with self.assertRaisesRegex(ValueError, "clean"):
                         yww.fetch_runtime()
