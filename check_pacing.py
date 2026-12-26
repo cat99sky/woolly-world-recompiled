@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Inspect an uninterrupted JP v32 60 Hz opening and 1-1 swap trace."""
+
+import argparse
+from pathlib import Path
+import re
+import statistics
+
+
+def report(log):
+    samples = {}
+    for match in re.finditer(r"\[gx2\] slow swap (\d+): ([0-9.]+) ms", log):
+        number, ms = int(match[1]), float(match[2])
+        if number in samples:
+            raise ValueError(f"Duplicate swap {number}. Use a single launch per file.")
+        samples[number] = ms
+
+    def window(start, end):
+        for number in range(start, end + 1):
+            if number not in samples:
+                raise ValueError(f"Missing swap {number}. Record with WWHD_LOG_SLOW_SWAP=0.001.")
+        return {n: samples[n] for n in range(start, end + 1)}
+
+    opening = window(490, 540)
+    worst = max(opening, key=opening.get)
+    route = window(6601, 9000)
+    values = sorted(route.values())
+    print(f"Opening peak {opening[worst]:.1f} ms at swap {worst}")
+    for n in (6617, 6957):
+        nearby = max(range(n - 5, n + 6), key=route.get)
+        print(f"Swap {n} took {route[n]:.1f} ms. Peak within five swaps "
+              f"{route[nearby]:.1f} ms at {nearby}")
+    print(f"1-1 ({len(values)} samples)  p95 {values[len(values) * 95 // 100 - 1]:.1f} ms  p99 {values[len(values) * 99 // 100 - 1]:.1f} ms"
+          f"  max {values[-1]:.1f} ms  median {statistics.median(values):.1f} ms")
+    outliers = [(n, t) for n, t in route.items() if t > 24]
+    print(f"{len(outliers)} swaps above 24 ms. Largest five {sorted(outliers, key=lambda p: -p[1])[:5]}")
+    for line in log.splitlines():
+        if "[vulkan] prewarm:" in line:
+            print(line)
+    if re.search(r"VK_ERROR|device lost|compilation failed|pipeline failed|\bVIOLATION\b|VUID-|SYNC-HAZARD",
+                 log, re.IGNORECASE):
+        raise ValueError("Renderer diagnostics require investigation.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path)
+    args = parser.parse_args()
+    try:
+        report(args.log.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
