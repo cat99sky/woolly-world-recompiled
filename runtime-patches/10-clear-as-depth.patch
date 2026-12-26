@@ -1,0 +1,218 @@
+diff --git a/runtime/src/gfx/vulkan/backend.h b/runtime/src/gfx/vulkan/backend.h
+index a5870ef56df7e98835ef2e0acb3ae75935617a41..a97786cc66db9f9198ae42b88a5d920c0d2ae43b 100644
+--- a/runtime/src/gfx/vulkan/backend.h
++++ b/runtime/src/gfx/vulkan/backend.h
+@@ -205,6 +205,7 @@ void sampler_smoke_test();
+ VkImageView sampled_texture_view(Surface*,const uint32_t* texWords);
+ Surface* find_or_create_surface(const SurfaceDesc&,bool forRendering);
+ bool requested_dump_frame(uint64_t frame);
++bool clear_color_as_depth(const uint32_t* regs);
+ Surface* color_target(const uint32_t*,int,uint32_t* slice=nullptr);
+ Surface* depth_target(const uint32_t*,uint32_t* slice=nullptr);
+ Surface* surface_from_color_buffer(uint32_t,uint32_t* firstSlice=nullptr,uint32_t* numSlices=nullptr);
+diff --git a/runtime/src/gfx/vulkan/draw.cpp b/runtime/src/gfx/vulkan/draw.cpp
+index e4d71bb2c4cb0f296341518ff0c628ebde1e4ce5..55c0c580f2a5c0c9ab5ad3c84ce4e3ac2141e12e 100644
+--- a/runtime/src/gfx/vulkan/draw.cpp
++++ b/runtime/src/gfx/vulkan/draw.cpp
+@@ -2721,6 +2721,11 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
+       LOG("[vk] frame=%llu draw=%llu skipped=%s cb0=%08X", frame, drawId,
+           reason, r[mmCB_COLOR0_BASE]);
+   };
++  if (r[gx2::kClearAsDepth] && prim == 0x11 && count == 4 && instances == 1 &&
++      clear_color_as_depth(r)) {
++    if (trace) LOG("[vk] frame=%llu draw=%llu clear-as-depth=%08X", frame, drawId, r[mmDB_DEPTH_BASE]);
++    return;
++  }
+   if (exportCount) {
+     // The fetch shader may use our compact descriptor (up to 64 entries).
+     auto before = R.streamResolves;
+diff --git a/runtime/src/gfx/vulkan/smoke.cpp b/runtime/src/gfx/vulkan/smoke.cpp
+index 697be0bcedcf852309414b10a1f37d9173f9e5b5..aa8e65ea2f3428dbaa106e36524e5ec552f8a06c 100644
+--- a/runtime/src/gfx/vulkan/smoke.cpp
++++ b/runtime/src/gfx/vulkan/smoke.cpp
+@@ -27,6 +27,9 @@
+ 
+ extern "C" void imp_gx2_GX2RCreateSurfaceUserMemory(Cpu*);
+ extern "C" void imp_gx2_GX2SetColorBuffer(Cpu*);
++extern "C" void imp_gx2_GX2SetSpecialState(Cpu*);
++extern "C" void imp_gx2_GX2BeginDisplayListEx(Cpu*);
++extern "C" void imp_gx2_GX2EndDisplayList(Cpu*);
+ extern "C" void imp_gx2_GX2CopyColorBufferToScanBuffer(Cpu*);
+ 
+ namespace gx2 { bool swap_backpressure_test(); }
+@@ -521,6 +524,60 @@ void depth_copy_check() {
+  g_depthCopyOverride=override;
+  fprintf(stderr,"[renderer smoke] depth/stencil target resized by aspect ratio and resolution without blits passed\n");
+ }
++// Fast clear via a depth alias must discard the previous frame even when
++// ordinary color writes are disabled. Exercise the GX2 calls and GPU readback.
++void clear_as_depth_check() {
++    auto* r = gx2::regs();
++    const std::vector<uint32_t> saved(r, r + gx2::kNumRegs);
++    std::fill_n(r, gx2::kNumRegs, 0u);
++    const uint32_t w = 64, h = 32;
++    const uint32_t addr = mem::host_alloc(w*h*4, 256);
++    r[mmCB_COLOR0_BASE] = r[mmDB_DEPTH_BASE] = addr;
++    r[mmCB_COLOR0_INFO] = 0x1au << 2;
++    r[mmCB_COLOR0_SIZE] = r[mmDB_DEPTH_SIZE] = (w/8-1) | ((w*h/64-1) << 10);
++    r[mmCB_COLOR0_TILE] = w | (1u<<16);
++    r[mmCB_COLOR0_FRAG] = h;
++    r[mmDB_HTILE_DATA_BASE] = (w<<16) | h;
++    r[Latte::REGADDR::PA_SC_GENERIC_SCISSOR_BR] = (h<<16) | w;
++    r[Latte::REGADDR::CB_COLOR_CONTROL] = 0x00cc0010;
++    Surface* s = color_target(r, 0);
++    require(s != nullptr, "fast clear fixture");
++    const float white[4] = {1,1,1,1}, color[4] = {0,0.25f,0.5f,1};
++    clear_image(*s, white);
++    std::memcpy(r + mmSQ_ALU_CONSTANT0_0, color, sizeof color);
++    Cpu cpu{};
++    // Replay on this thread, independent of the asynchronous host queue.
++    const uint32_t list = mem::host_alloc(256, 256);
++    auto state = [&](unsigned i, bool on) {
++        cpu.r[3] = list; cpu.r[4] = 256;
++        imp_gx2_GX2BeginDisplayListEx(&cpu);
++        cpu.r[3] = i; cpu.r[4] = on;
++        imp_gx2_GX2SetSpecialState(&cpu);
++        imp_gx2_GX2EndDisplayList(&cpu);
++        const uint32_t call[] = {gx2::OP_CALL | (2u<<8), list, cpu.r[3]};
++        gx2::execute(call, std::size(call));
++    };
++    state(0, true);
++    require(!clear_color_as_depth(r), "state 0 alone cleared color");
++    state(8, true);
++    r[mmDB_DEPTH_BASE] += 256;
++    require(!clear_color_as_depth(r), "unrelated depth target cleared color");
++    r[mmDB_DEPTH_BASE] = addr;
++    r[Latte::REGADDR::PA_SC_GENERIC_SCISSOR_BR]--;
++    require(!clear_color_as_depth(r), "partial clear expanded to full image");
++    r[Latte::REGADDR::PA_SC_GENERIC_SCISSOR_BR]++;
++    const uint8_t original[4] = {255,255,255,255};
++    rgba_is(read_image(*s, VK_IMAGE_ASPECT_COLOR_BIT, 4), original, "unexpected clear");
++    const uint32_t packet[] = {gx2::OP_DRAW | (4u<<8), 0x11, 4, 0, 1};
++    gx2::execute(packet, std::size(packet));
++    const uint8_t expected[4] = {0,64,128,255};
++    rgba_is(read_image(*s, VK_IMAGE_ASPECT_COLOR_BIT, 4), expected, "clear-as-depth left stale color");
++    state(8, false); state(0, false);
++    require(!r[gx2::kFastClear] && !r[gx2::kClearAsDepth], "fast clear flags remained set");
++    std::copy(saved.begin(), saved.end(), r);
++    fprintf(stderr,"[renderer smoke] GX2 clear-as-depth isolation and readback passed\n");
++}
++
+ // Volume render targets (issue #53, the Picto Box): the game renders 8x8x8 colour-grading volumes
+ // slice by slice (GX2 colour buffers of a 3D surface, the view selecting the slice) and samples them
+ // as 3D textures. The render target must be a volume whose slices are attachments, and the sampled
+@@ -1590,6 +1647,7 @@ int renderer_smoke_test() {
+    tiled_overlay_check();
+    cpu_overlay_check();
+    depth_copy_check();
++   clear_as_depth_check();
+    volume_target_check();
+    Image rendered(64,64,0x1a);stream_forward_check(rendered.s);indexed_stream_check();dynamic_uniform_check(rendered.s);vertex_window_check(rendered.s);triangle(rendered.s);
+    if(R.tv.scan)destroy_surface_image(R.tv.scan.get());R.tv.scan=std::make_unique<Surface>();auto& scan=*R.tv.scan;scan.width=64;scan.height=64;scan.format=0x1a;scan.fmt=format_info(scan.format,false);create_surface_image(&scan,false);resample(&rendered.s,&scan,1);mark_gpu_written(&scan);
+diff --git a/runtime/src/gfx/vulkan/surfaces.cpp b/runtime/src/gfx/vulkan/surfaces.cpp
+index 016055df72481d79af085b353ad5b28163a3b62e..2dd03d904bb5e222ec18885cb1ac3f972ffc07e8 100644
+--- a/runtime/src/gfx/vulkan/surfaces.cpp
++++ b/runtime/src/gfx/vulkan/surfaces.cpp
+@@ -16,6 +16,7 @@
+ #include "Cafe/HW/Latte/ISA/RegDefines.h"
+ #include "Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.h"
+ #include "gx2/gx2.h"
++#include "gx2/gx2_regs.h"
+ #include "gx2_texture_regs.h"
+ #include "runtime.h"
+ #include <algorithm>
+@@ -1209,8 +1210,7 @@ void upload_surface(Surface* s) {
+     transition_image(s,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+     s->contentHash=hash;s->writeSeq=next_write_seq();s->dirty=false;++g_stat_uploads;
+ }
+-void clear_color(const uint32_t*,uint32_t cb,const float rgba[4]) {
+-    uint32_t first,num;auto* s=surface_from_color_buffer(cb,&first,&num);if(!s)return;
++static void clear_color_range(Surface* s,uint32_t first,uint32_t num,const float rgba[4]) {
+     if(s->fmt.depth||s->fmt.compressed)throw std::runtime_error("GX2 clear color requires an uncompressed color surface");
+     VkClearColorValue value{};
+     for(unsigned i=0;i<4;++i) {
+@@ -1238,6 +1238,37 @@ void clear_color(const uint32_t*,uint32_t cb,const float rgba[4]) {
+     VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,0,1,s->imageType==VK_IMAGE_TYPE_3D?0:first,s->imageType==VK_IMAGE_TYPE_3D?1:num};
+     vkCmdClearColorImage(command_buffer(),s->image,s->layout,&value,1,&range);mark_gpu_written(s);
+ }
++void clear_color(const uint32_t*,uint32_t cb,const float rgba[4]) {
++    uint32_t first,num;auto* s=surface_from_color_buffer(cb,&first,&num);if(!s)return;
++    clear_color_range(s,first,num,rgba);
++}
++
++// Cemu RendererCore.cpp, LatteDraw_handleSpecialState8_clearAsDepth:
++// GX2 can clear a color allocation through a temporary depth binding.
++// Our DB_DEPTH_BASE stores a byte address, HTILE_DATA_BASE stores dimensions.
++bool clear_color_as_depth(const uint32_t* regs) {
++    // YWW binds the same allocation as CB0 and DB for a full-surface
++    // clear. Leave unrelated depth draws, partial clears and arrays alone.
++    if (!regs[gx2::kFastClear] || !regs[gx2::kClearAsDepth] ||
++        !regs[mmDB_DEPTH_BASE] || regs[mmDB_DEPTH_BASE] != regs[mmCB_COLOR0_BASE] ||
++        regs[mmDB_DEPTH_SIZE] != regs[mmCB_COLOR0_SIZE]) return false;
++    const uint32_t tile = regs[mmCB_COLOR0_TILE];
++    const uint32_t w = tile & 0xffff, h = regs[mmCB_COLOR0_FRAG];
++    const uint32_t tl = regs[Latte::REGADDR::PA_SC_GENERIC_SCISSOR_TL];
++    const uint32_t br = regs[Latte::REGADDR::PA_SC_GENERIC_SCISSOR_BR];
++    if (!w || !h || (tile & gx2::kColorTarget3D) || gx2::color_target_slices(tile) != 1 ||
++        regs[gx2::kDepthSlicesReg] > 1 || regs[mmDB_HTILE_DATA_BASE] != ((w << 16) | h) ||
++        (tl & 0x7fff7fff) || (br & 0x7fff) < w || ((br >> 16) & 0x7fff) < h ||
++        ((regs[mmCB_COLOR0_INFO] >> 2) & 0x3f) != 0x1a) return false;
++    auto* color = color_target(regs, 0);
++    if (!color || color->fmt.pixel != VK_FORMAT_R8G8B8A8_UNORM) return false;
++    // The fast-clear pixel shader exports the first pixel constant.
++    // Use the regular Vulkan clear so the write and its aliases are tracked.
++    float rgba[4];
++    std::memcpy(rgba, regs + mmSQ_ALU_CONSTANT0_0, sizeof rgba);
++    clear_color_range(color, 0, 1, rgba);
++    return true;
++}
+ void clear_depth_stencil(const uint32_t*,uint32_t db,float depth,uint32_t stencil,uint32_t flags) {
+     uint32_t first,num;auto* s=surface_from_depth_buffer(db,&first,&num);if(!s)return;
+     VkImageAspectFlags aspects=0;if(flags&1)aspects|=VK_IMAGE_ASPECT_DEPTH_BIT;if((flags&2)&&s->fmt.stencil)aspects|=VK_IMAGE_ASPECT_STENCIL_BIT;
+diff --git a/runtime/src/gx2/gx2_core.cpp b/runtime/src/gx2/gx2_core.cpp
+index 963faa564b04c1820600bf2b012a6de3a6306804..fd3b7149ccbee4a59f6f02d6be0b9f562584a74d 100644
+--- a/runtime/src/gx2/gx2_core.cpp
++++ b/runtime/src/gx2/gx2_core.cpp
+@@ -49,6 +49,7 @@ uint32* regs() { return g_regs; }
+ extern "C" { uint64_t g_shader_state_gen = 1; }
+ 
+ static bool shader_irrelevant(uint32 reg) {
++    if (reg == kFastClear || reg == kClearAsDepth) return true;
+ #ifdef WWHD_HAS_VULKAN
+     // Vulkan resolves texture addresses freshly in bind_stage. These words do
+     // not participate in shader translation; keep Metal's broader dirty gate.
+diff --git a/runtime/src/gx2/gx2_regs.h b/runtime/src/gx2/gx2_regs.h
+index c2e7f7f6f52cc236b1d6c6785e1e6fc1fc6a9242..2ede7aa612f2bdb47c99b530afc60f392f7e62b8 100644
+--- a/runtime/src/gx2/gx2_regs.h
++++ b/runtime/src/gx2/gx2_regs.h
+@@ -12,6 +12,11 @@
+ namespace gx2 {
+ 
+ constexpr uint32 kNumRegs = 0x10000;
++// Private slots in LatteContextRegister::padding_3C288. A normal register
++// write preserves ordering in display lists and context shadows, without
++// extending the 64K-word register file or changing the save-state format.
++constexpr uint32 kFastClear = 0xFFF0;
++constexpr uint32 kClearAsDepth = 0xFFF8;
+ 
+ // shader binding helpers (write into an explicit register array)
+ void bind_vertex_shader_regs(uint32* regs, uint32 shader);    // GX2VertexShader* (guest address)
+diff --git a/runtime/src/gx2/gx2_state.cpp b/runtime/src/gx2/gx2_state.cpp
+index f313eb02224aabbd755a2240d171b10e0d5e3b64..02bcc609d8e32b1c42e66e07507307aba644b6ee 100644
+--- a/runtime/src/gx2/gx2_state.cpp
++++ b/runtime/src/gx2/gx2_state.cpp
+@@ -170,9 +170,13 @@ HLE(gx2, GX2SetPolygonOffset) {
+     set_reg(REGADDR::PA_SU_POLY_OFFSET_BACK_OFFSET, bits(2, 1));
+     set_reg(REGADDR::PA_SU_POLY_OFFSET_CLAMP, bits(4, 1));
+ }
+-// Cemu's renderers act only on special states 0 (fast clear), 5 and 8; TP HD sets 2, which needs nothing
++// Preserve the fast-clear and clear-as-depth flags in the GX2 stream.
+ HLE(gx2, GX2SetSpecialState) {
+     const uint32 state = arg(c, 0);
++    if (state == 0 || state == 8) {
++        set_reg(state == 0 ? gx2::kFastClear : gx2::kClearAsDepth, arg(c, 1) != 0);
++        return;
++    }
+     if (state == 2) return;
+     static const bool trace = [] {
+         const char* value = std::getenv("WWHD_TRACE_SPECIAL_STATE");
