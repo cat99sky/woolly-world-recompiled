@@ -177,7 +177,10 @@ def run(game, save):
     if not stamp.is_file() or stamp.read_text(encoding="ascii").strip() != RUNTIME_TREE:
         raise ValueError("Runtime changed. Rebuild before playing: python3 yww.py build GAME")
     save.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, WWHD_RPX="pj023.rpx", WWHD_INTERP="0", WWHD_INTERP_FPS="60",
+    # YWW has no draw-only interpolation passes. Cap the virtual display too,
+    # since saved settings or hotkeys can re-enable 120/240 Hz after startup.
+    env = dict(os.environ, WWHD_DISPLAY_HZ="60", WWHD_UNCAPPED="0", WWHD_VK_UNCAPPED="0",
+               WWHD_RPX="pj023.rpx", WWHD_INTERP="0", WWHD_INTERP_FPS="60",
                WWHD_GAME_UI_ONLY="1", WWHD_PRO_CONTROLLER="1", WWHD_VIEW_BUTTON="0")
     env.setdefault("WWHD_RES_SCALE", "1")
     state = save.parent / "runtime"
