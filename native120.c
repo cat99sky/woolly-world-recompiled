@@ -71,8 +71,12 @@ static void dispatch_world(Cpu *c) {
     unsigned frame = atomic_load(&swaps_seen), step = atomic_load(&phase);
     if (atomic_load(&trace) && c->pc == 0x02AAB100) {
         uint32_t obj = c->r[3];
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
         fprintf(stderr, "[yww-camera] %u %.7f %.7f %.7f\n", frame,
                 ldf32(obj+0x33c), ldf32(obj+0x2b0), ldf32(obj+0x2b8));
+        fprintf(stderr, "[yww-map-state] %u %.6f %u\n", frame,
+                (double)now.tv_sec + now.tv_nsec * 1e-9, ld32(obj+0x118));
     }
     Task *t = lookup(c->pc, c->r[3], frame);
     if (!t) {
@@ -190,6 +194,11 @@ double yww_dt(uint32_t owner) {
     return owner && owner == controller && atomic_load(&phase) ? 0.5 : 1.0;
 }
 double yww_tick(void) { return atomic_load(&full_logic) ? 0.5 : 1.0; }
+// The engine publishes time units during boot, before the first guest swap.
+double yww_clock_step(void) {
+    return enabled("YWW_NATIVE_RATE", "120") && enabled("YWW_GLOBAL_120", "1") &&
+           enabled("YWW_LOGIC_120", "1") ? 0.5 : 1.0;
+}
 double yww_air_dt(uint32_t owner) {
     return atomic_load(&full_logic) ? yww_dt(owner) : 1.0;
 }
@@ -229,7 +238,7 @@ void __wrap__ZN6interp9step_doneEv(void) {
     if (requested < 0) {
         requested = enabled("YWW_NATIVE_RATE", "120");
         atomic_store(&global_rate, requested && enabled("YWW_GLOBAL_120", "1"));
-        int full = atomic_load(&global_rate) && enabled("YWW_LOGIC_120", "1");
+        int full = yww_clock_step() == 0.5;
         atomic_store(&full_logic, full);
         int log_tasks = enabled("YWW_TRACE_TASKS", "1");
         int pair_tasks = requested && !full && !enabled("YWW_WORLD_TASKS", "0");

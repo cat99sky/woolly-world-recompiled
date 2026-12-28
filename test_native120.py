@@ -54,6 +54,29 @@ class NativeTest(unittest.TestCase):
         summary = next((self.root / "full").rglob("summary.txt")).read_text()
         self.assertIn("Logic/s min 119.88 max 119.88  extra draws 0", summary)
 
+    def test_transition_replay(self):
+        log = self.root / "motion.log"
+        for rate in (60, 120):
+            env = compare.replay_inputs(rate)
+            scale = rate // 60
+            self.assertIn("4160-4168:8000" if rate == 60 else "8320-8337:8000", env["WWHD_PRESS"])
+            self.assertIn("6250-6270:K" if rate == 60 else "12499-12540:K", env["WWHD_KEYS"])
+            log.write_text(f"[yww-map-state] {4160*scale} 1.0 12\n")
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                compare.replay_summary(log, rate)
+            with log.open("a") as out:
+                out.write(f"[yww-map-state] {4203*scale} 1.7 17\n"
+                          f"[yww-map-state] {4335*scale} 3.9 18\n"
+                          f"[yww-motion] {4475*scale} 6.2 0 0 0 0 0\n")
+                for start in (6250, 6370):
+                    for i in range(rate+1):
+                        frame = (start-1)*scale+1+i
+                        height = 3 if 0 < i < rate//2 else 0
+                        out.write(f"[yww-motion] {frame} {frame/rate} 0 {i/rate} {height} 0 0\n")
+            report = compare.replay_summary(log, rate)
+            self.assertIn("first player 5.2000", report)
+            self.assertEqual(report.count("airtime 0.5000 s"), 2)
+
     def test_missing_unit(self):
         with self.assertRaisesRegex(ValueError, "Missing JP"):
             n.install(self.root)
@@ -121,7 +144,8 @@ class NativeTest(unittest.TestCase):
             n.install(self.root)
         self.assertEqual(unit.read_text().count("yww_dt(c->r[31])"), 10)
         self.assertEqual(unit.read_text().count("yww_counter_dt(c->r[31])"), 1)
-        self.assertEqual(unit.read_text().count("yww_tick()"), 5)
+        self.assertEqual(unit.read_text().count("yww_tick()"), 7)
+        self.assertEqual(unit.read_text().count("yww_clock_step() * "), 3)
         self.assertEqual(unit.read_text().count("yww_air_dt(c->r["), 10)
         self.assertEqual(unit.read_text().count("+ yww_inc;"), 4)
         include = str(self.runtime / "runtime/include")
@@ -254,6 +278,7 @@ int yww_skip_action(uint32_t);
 unsigned yww_action_step(uint32_t);
 double yww_tick();
 double yww_decay(double);
+double yww_clock_step();
 void indirect(Cpu *c) { ppc_dispatch(c); }
 void yww_map();
 extern unsigned calls,ticks,counts[10],fast,pairing;
@@ -278,6 +303,8 @@ void frame() {
     c.pc=0x02BD89A0; ppc_dispatch(&c); interp::step_done();
 }
 int main(int argc, char **){
+    // The engine sets its time units before step_done starts the scheduler.
+    assert(yww_clock_step()==(argc==5?0.5:1.0));
     fast = argc>1; pairing = argc>2;
     if (argc>=4) {
         bool full=argc==5;
@@ -289,6 +316,7 @@ int main(int argc, char **){
         for(int i=0;i<120;i++) tick();
         assert(logic==(full?120:60) && render==120 && other==120 && calls==0);
         assert(yww_tick()==(full?0.5:1.0) && yww_decay(0.25)==(full?0.5:0.25));
+        assert(yww_clock_step()==yww_tick());
         active=1;
         tick(); tick(); tick();
         assert(calls==(full?3:2));

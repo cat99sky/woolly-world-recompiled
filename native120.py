@@ -30,6 +30,15 @@ SITES = {
 # Keep velocity in original units. Scale acceleration and displacement
 # separately. Two applications of half-step drag must equal one full step.
 TIME_SITES = {
+    # Opening and closing the confirmation panel uses a fixed per-frame
+    # change in opacity, independent of the script clock.
+    "02098394": (("02098450: ED8C682A", "c->f[13].ps0"),
+                 ("0209850C: ED8C0028", "c->f[0].ps0")),
+    # Engine seconds and normalized frames per update. Scale at publication
+    # so script tracks, layout animations and fades all read the same clock.
+    "02BD94A8": (("02BD9540: D1AB1F7C", "c->f[13].ps0"),
+                 ("02BD95A0: D1AB1F7C", "c->f[13].ps0"),
+                 ("02BD95CC: D16C1F78", "c->f[11].ps0")),
     "028863EC": (("02886458: EC0C07BA", "c->f[12].ps0"),),
     "028864F4": (("028865C4: EC0A5FFA", "c->f[10].ps0"),
                  ("028865E8: EC0A5FFA", "c->f[10].ps0")),
@@ -63,6 +72,7 @@ ENTRIES = {
 DECL = """
 extern void yww_map(void);
 extern double yww_tick(void);
+extern double yww_clock_step(void);
 extern double yww_air_dt(uint32_t);
 extern double yww_counter_dt(uint32_t);
 extern unsigned yww_player_unit(uint32_t);
@@ -92,7 +102,9 @@ def transform(body, name):
         lines = [line for line in body.splitlines() if marker in line]
         if len(lines) != 1:
             raise ValueError(f"Unexpected JP v32 opcode at {marker}")
-        if name == "02192154":
+        if name == "02BD94A8":
+            replacement = "yww_clock_step() * " + operand
+        elif name == "02192154":
             replacement = "yww_inc"
         elif name == "0289EA98":
             # Full logic adjusts the action age at its source (+0x1c8+0x24).

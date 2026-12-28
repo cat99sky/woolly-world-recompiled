@@ -8,12 +8,14 @@ Build with `python3 yww.py build GAME --native120`. For JP v32 single-player tes
 `python3 compare_native120.py GAME --save SAVE --logic120` or run a disposable save
 directly with `python3 yww.py run GAME --save COPY --logic120`.
 
-This option starts half steps at the first swap and keeps them active across scene
-changes. It disables logic-child deferral and world task pairing. Enemy action
+This option halves the engine's elapsed seconds and normalized frame delta at
+boot and across scene changes. It preserves the original rate constants used by
+player physics. It disables logic-child deferral and world task pairing. Enemy action
 callbacks run on both steps. Their original integer counters advance once per
-pair, so check for repeated events triggered by equality tests. The title orbit,
-world map velocity, drag, displacement and air control have individual timing
-adjustments. The player's action state at controller + 0x1C8 and flutter timer
+pair, so check for repeated events triggered by equality tests. Scripted scenes
+and fades read the shared clock. Confirmation panel progress, title orbit,
+map movement and air control have separate adjustments.
+The player's action state at controller + 0x1C8 and flutter timer
 at +0xDC retain original counter units. The flutter curve at +0xD0 advances by
 half a frame per update. Read the integer action age directly in this mode.
 The startup sequence and other unconverted animations and timers can still run
@@ -23,6 +25,22 @@ Set `YWW_TRACE_TASKS=1 YWW_TRACE_MOTION=1` to record per-window logic, draw and
 swap rates, per-tick camera angle and map X/Z, and player positions. Compare
 elapsed time and displacement at matching input durations. Scheduler rates alone
 cannot establish game speed.
+
+### Replaying the first island
+
+Run `python3 compare_native120.py GAME --save SAVE --replay-1-1` on Linux with an
+existing save positioned at the first island. The script copies the save twice,
+uses the SDL offscreen driver, disables live input and audio, then replays the
+same sequence at 60 and 120 Hz. It assumes the same slot and menu layout as
+the JP v32 single-player test route. A missing transition or jump fails the run.
+
+The report uses monotonic timestamps from the last confirmation press at
+frame 4160 or 8320 to map state 17 (entry script), state 18 (fade) and the first
+player callback. Loading and stalls contribute to the last interval. For a
+separate check of simulation progress, compare the frame numbers in
+`[yww-map-state]` and `[yww-motion]` divided by their respective target rates.
+Short jump and flutter durations run from the last grounded sample to the
+first return to the starting height. Compare these results only on level ground.
 
 ## Global rendering option
 
