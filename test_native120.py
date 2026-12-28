@@ -122,7 +122,7 @@ class NativeTest(unittest.TestCase):
         self.assertEqual(unit.read_text().count("yww_dt(c->r[31])"), 10)
         self.assertEqual(unit.read_text().count("yww_counter_dt(c->r[31])"), 1)
         self.assertEqual(unit.read_text().count("yww_tick()"), 5)
-        self.assertEqual(unit.read_text().count("yww_air_dt(c->r["), 8)
+        self.assertEqual(unit.read_text().count("yww_air_dt(c->r["), 10)
         self.assertEqual(unit.read_text().count("+ yww_inc;"), 4)
         include = str(self.runtime / "runtime/include")
         self.assertIn("yww_guard_imp_os_wait", (self.root / "table.c").read_text())
