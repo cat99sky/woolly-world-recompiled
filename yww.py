@@ -22,9 +22,13 @@ LOCAL_PATCHES = (
     "08-vulkan-pacing.patch",
     "09-particle-pipeline-warmup.patch",
     "10-clear-as-depth.patch",
+    "11-vulkan-midpoint.patch",
 )
+MIDPOINT_SHA256 = "1d6c779a434ee4bc420740d0dc5cdf8347cc93b14611300408a09836f8d37122"
 RUNTIME_TREE = "cd72224fcd361f39edb42dae70ae271f499bd3e4"
+BUILD_STAMP = RUNTIME_TREE + "+" + MIDPOINT_SHA256
 PREVIOUS_TREES = (
+    RUNTIME_TREE,
     "ec515c898f9a1218911a5872f84eb37693ad0cbd",
     "39e46328858ff1c94f04b23958bcaae2b027b150",
     "7760c12a5093ebb3fd0864786b1502639d97ba80",
@@ -57,18 +61,33 @@ def check_tree(git, expected, env=None):
         raise ValueError(f"Runtime tree mismatch. Replayed {actual}, expected {expected}.")
 
 
-def apply_local_patches(git):
-    """Verify the standalone changes before touching the managed checkout."""
+def replay_local(git, env=None):
+    """Pin the entire pre-midpoint tree and the exact patch applied to it."""
+    for name in LOCAL_PATCHES:
+        data = (PATCH_DIR / name).read_bytes()
+        if name == "11-vulkan-midpoint.patch":
+            check_tree(git, RUNTIME_TREE, env)
+            if hashlib.sha256(data).hexdigest() != MIDPOINT_SHA256:
+                raise ValueError("Unexpected Vulkan midpoint patch.")
+        subprocess.run(git + ["apply", "--cached", "-"], input=data, env=env, check=True)
+    if LOCAL_PATCHES[-1] != "11-vulkan-midpoint.patch":
+        check_tree(git, RUNTIME_TREE, env)
+    return subprocess.check_output(git + ["write-tree"], text=True, env=env).strip()
+
+
+def runtime_tree(git):
+    """Reconstruct the expected tree independently of the player's checkout."""
     with tempfile.TemporaryDirectory(prefix="yww-index-") as folder:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(folder) / "index"))
         subprocess.run(git + ["read-tree", REVISION], env=env, check=True)
-        for name in LOCAL_PATCHES:
-            subprocess.run(git + ["apply", "--cached", str(PATCH_DIR / name)], env=env, check=True)
-        check_tree(git, RUNTIME_TREE, env)
+        return replay_local(git, env)
+
+
+def apply_local_patches(git, tree):
     # A detached local commit leaves a clean worktree and requires no Git identity.
     commit = subprocess.check_output(
         git + ["-c", "user.name=YWW build", "-c", "user.email=build@example.invalid",
-               "commit-tree", RUNTIME_TREE, "-p", REVISION, "-m", "Apply YWW runtime patches"],
+               "commit-tree", tree, "-p", REVISION, "-m", "Apply YWW runtime patches"],
         text=True).strip()
     subprocess.run(git + ["checkout", "--detach", commit], check=True)
 
@@ -88,23 +107,26 @@ def fetch_runtime():
         detached = subprocess.run(git + ["symbolic-ref", "-q", "HEAD"], capture_output=True)
         if detached.returncode != 1:
             raise ValueError("Unexpected runtime branch. Move .build/runtime aside and retry.")
-        if LOCAL_PATCHES and current != REVISION:
+        if LOCAL_PATCHES and current not in (REVISION, PREVIOUS_REVISION, *LEGACY_REVISIONS):
+            tree = runtime_tree(git)
             meta = subprocess.check_output(git + ["show", "-s", "--format=%T %P", "HEAD"], text=True)
-            if meta.split() == [RUNTIME_TREE, REVISION]:
-                print(f"Runtime tree {RUNTIME_TREE}", flush=True)
+            if meta.split() == [tree, REVISION]:
+                print(f"Runtime tree {tree}", flush=True)
                 return
-            if any(meta.split() == [tree, REVISION] for tree in PREVIOUS_TREES):
-                apply_local_patches(git)
-                print(f"Runtime tree {RUNTIME_TREE}", flush=True)
+            if any(meta.split() == [old, REVISION] for old in PREVIOUS_TREES):
+                apply_local_patches(git, tree)
+                print(f"Runtime tree {tree}", flush=True)
                 return
         if current not in (REVISION, PREVIOUS_REVISION, *LEGACY_REVISIONS):
             raise ValueError("Unexpected runtime revision. Move .build/runtime aside and retry.")
     if current != REVISION:
         subprocess.run(git + ["fetch", "--depth=1", REMOTE, REVISION], check=True)
         subprocess.run(git + ["checkout", "--detach", REVISION], check=True)
+    tree = REVISION
     if LOCAL_PATCHES:
-        apply_local_patches(git)
-    print(f"Runtime tree {RUNTIME_TREE}", flush=True)
+        tree = runtime_tree(git)
+        apply_local_patches(git, tree)
+    print(f"Runtime tree {tree}", flush=True)
 
 
 def check_patches():
@@ -126,13 +148,8 @@ def check_patches():
             subprocess.run(git + ["apply", "--cached", str(patch)], check=True)
         expected = subprocess.check_output(git + ["rev-parse", REVISION + "^{tree}"], text=True).strip()
         check_tree(git, expected)
-        for patch in series[split:]:
-            print(f"Checking {patch.name}", flush=True)
-            subprocess.run(git + ["apply", "--cached", str(patch)], check=True)
-        if LOCAL_PATCHES:
-            check_tree(git, RUNTIME_TREE)
-        print(f"{len(series)} patches verified. Runtime tree {RUNTIME_TREE if LOCAL_PATCHES else expected}.",
-              flush=True)
+        tree = replay_local(git) if LOCAL_PATCHES else expected
+        print(f"{len(series)} patches verified. Runtime tree {tree}.", flush=True)
 
 
 def build(game):
@@ -164,22 +181,22 @@ def build(game):
                     "-DCMAKE_BUILD_TYPE=Release", "-DWWHD_RENDERER=VULKAN",
                     f"-DGEN_DIR={generated}"], check=True)
     subprocess.run(["cmake", "--build", str(binary_dir), "--target", "wwhd"], check=True)
-    stamp.write_text(RUNTIME_TREE + "\n", encoding="ascii")
+    stamp.write_text(BUILD_STAMP + "\n", encoding="ascii")
     print(binary_dir / "wwhd")
 
 
-def run(game, save):
+def run(game, save, fps=60):
     verify(game)
     binary = WORK / "jp-v32/cmake/wwhd"
     if not binary.is_file():
         raise ValueError("Build this title first with: python3 yww.py build GAME")
     stamp = binary.parent / "runtime-revision"
-    if not stamp.is_file() or stamp.read_text(encoding="ascii").strip() != RUNTIME_TREE:
+    if not stamp.is_file() or stamp.read_text(encoding="ascii").strip() != BUILD_STAMP:
         raise ValueError("Runtime changed. Rebuild before playing: python3 yww.py build GAME")
     save.mkdir(parents=True, exist_ok=True)
     # YWW has no draw-only interpolation passes. Cap the virtual display too,
     # since saved settings or hotkeys can re-enable 120/240 Hz after startup.
-    env = dict(os.environ, WWHD_DISPLAY_HZ="60", WWHD_UNCAPPED="0", WWHD_VK_UNCAPPED="0",
+    env = dict(os.environ, YWW_OUTPUT_FPS=str(fps), WWHD_DISPLAY_HZ="60", WWHD_UNCAPPED="0", WWHD_VK_UNCAPPED="0",
                WWHD_RPX="pj023.rpx", WWHD_INTERP="0", WWHD_INTERP_FPS="60",
                WWHD_GAME_UI_ONLY="1", WWHD_PRO_CONTROLLER="1", WWHD_VIEW_BUTTON="0")
     env.setdefault("WWHD_RES_SCALE", "1")
@@ -204,6 +221,8 @@ def main():
         cmd.add_argument("game", type=Path, help="root of your extracted JP v32 game")
         if name == "run":
             data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+            cmd.add_argument("--fps", type=int, choices=(60, 120), default=60,
+                             help="TV output (120 enables experimental GPU frame generation)")
             cmd.add_argument("--save", type=Path, default=data / "woolly-world-recompiled/save")
     args = parser.parse_args()
     if args.action == "fetch":
@@ -217,7 +236,7 @@ def main():
     elif args.action == "verify":
         verify(args.game.resolve())
     else:
-        run(args.game.resolve(), args.save.resolve())
+        run(args.game.resolve(), args.save.resolve(), args.fps)
 
 
 if __name__ == "__main__":

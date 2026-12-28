@@ -22,11 +22,24 @@ The original SteamOS development builds used a Fedora build environment. The gam
 3. `python3 yww.py build GAME` performs both checks and recompiles the local executable. It stages the translator without the Zelda-specific hooks. The runtime contains weak stand-ins for Zelda-only linkage. The game executable is `.build/jp-v32/cmake/wwhd`; the filename is inherited from upstream.
 4. `python3 yww.py run GAME` verifies the input again, sets the RPX name and Pro Controller mode, and starts the locally built binary. Saves default to `$XDG_DATA_HOME/woolly-world-recompiled/save` or `~/.local/share/woolly-world-recompiled/save`. For a separate save, append `--save /path/to/test/save`.
 
-### High-refresh displays
+### Experimental 120 Hz TV output
 
-Keep your monitor at its usual refresh rate. Launch with `python3 yww.py run` to cap the runtime's virtual display at 60 Hz and disable inherited uncapped flags. The shared 120/240 fps modes rely on draw-only passes that this game does not implement. Running the binary directly bypasses the launcher guard. Leave interpolation, debug uncapped mode and turbo off in the runtime settings.
+Rebuild once after updating. Set the desktop or Game Mode display to 120 Hz or higher, remove any 60 fps compositor limit and run:
 
-The launcher checks the runtime tree recorded at build time before starting the game. Run the build command after updating the driver. Runtime settings and caches live under a sibling directory named `runtime` next to the save directory. This keeps other games’ settings and mod profiles separate.
+```sh
+python3 yww.py build GAME
+python3 yww.py run GAME --fps 120
+```
+
+Replace GAME with the extracted JP v32 directory. Use `--fps 60` (default) for a same-save comparison. Leave turbo and debug uncapped mode off. Choose the output rate through the launcher. The shared runtime's interpolation menu uses another title's hooks and cannot enable this path.
+
+Patch 11 keeps the game's requested swap interval and native virtual vsync. Two successive TV scans stay on the GPU. A 320×180 fragment pass estimates local motion from symmetric patch comparisons. A second pass warps both endpoints halfway and rejects weak matches in favor of the current image. The renderer queues this midpoint before the new original using FIFO. The extra present never advances guest input, physics, audio, GamePad presentation or frame counters. This adds presentation latency and GPU work. It cannot recover hidden detail or increase the game's input sampling rate.
+
+On a supported display the window title reports guest flips, successful TV presents and generated presents per second. In smooth 60 Hz gameplay expect roughly 60 / 120 / 60 after warmup. The counters measure submissions accepted by the presentation queue. Check actual display cadence with a compositor overlay. On 144 or 165 Hz fixed-refresh displays, cadence can be uneven. Prefer 120 Hz for testing. A missing or low SDL refresh reading, resize, capture, menu input, long stall or missing TV scan can suppress generation.
+
+Compare the same timed run in 1-1 at both settings. Check jump duration, music sync, horizontal scrolling, particles, fixed HUD edges, scene cuts, pause/resume and resizing. Check 1-8 bloom if available. Fast motion or occlusion can produce local judder or artifacts. Report the GPU, display Hz, title counters and scene when comparing.
+
+The launcher checks the build marker recorded at build time before starting the game. Run the build command after updating the driver. Runtime settings and caches live under a sibling directory named `runtime` next to the save directory. This keeps other games’ settings and mod profiles separate.
 
 For Steam Game Mode, add the system Python 3 executable as a non-Steam game and set the launch arguments to the absolute path to `yww.py`, then `run`, then the absolute game directory. Quote paths that contain spaces. For instance:
 
@@ -53,6 +66,6 @@ This exercises the patched renderer using software Vulkan. The title-specific tr
 
 ## Reviewing runtime changes
 
-Run `python3 yww.py check-patches` with Git and network access. The command fetches the base and pinned commits into a temporary bare repository, applies the [source patches](../runtime-patches/README.md) to its index and checks two Git trees. Patches 01 through 06 must reproduce the shared revision. Patches 07 through 10 must then produce the standalone tree pinned in `yww.py`. This checks file contents, paths and modes. It leaves the build checkout and saves alone. Run `python3 test_yww.py` for offline driver tests.
+Run `python3 yww.py check-patches` with Git and network access. The command fetches the base and pinned commits into a temporary bare repository, applies the [source patches](../runtime-patches/README.md) to its index and checks two Git trees. Patches 01 through 06 must reproduce the shared revision. Patches 07 through 10 must then produce the standalone tree pinned in `yww.py`. Patch 11 is pinned by SHA-256 on top of that verified tree. The driver reconstructs the resulting Git tree for subsequent checkout comparisons. It leaves the build checkout and saves alone. Run `python3 test_yww.py` for offline driver tests.
 
 Keep the patches, base and runtime pin in sync when updating the shared runtime. Preserve its license and attribution. The normal build already includes the fixes, so applying the patches to `.build/runtime` a second time would fail.

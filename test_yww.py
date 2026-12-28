@@ -205,13 +205,13 @@ class DriverTests(unittest.TestCase):
         (output / "wwhd").touch()
         stamp = output / "runtime-revision"
         with patch.object(yww, "verify"), patch.object(os, "chdir"), patch.object(os, "execve") as run:
-            for old in (None, yww.PREVIOUS_REVISION, yww.REVISION):
+            for old in (None, yww.PREVIOUS_REVISION, yww.REVISION, yww.RUNTIME_TREE):
                 if old:
                     stamp.write_text(old)
                 with self.assertRaisesRegex(ValueError, "Rebuild"):
                     yww.run(game, save)
             run.assert_not_called()
-            stamp.write_text(yww.RUNTIME_TREE)
+            stamp.write_text(yww.BUILD_STAMP)
             yww.run(game, save)
             _, args, env = run.call_args.args
             self.assertEqual(args[-2:], ["--save", str(save)])

@@ -1,0 +1,358 @@
+diff --git a/runtime/src/gfx/vulkan/backend.cpp b/runtime/src/gfx/vulkan/backend.cpp
+index 0b3cc1303f93ee62fde7348eac46032ef79e92a6..bdc52d541bf7078db543b9314b9bc71ad9065242 100644
+--- a/runtime/src/gfx/vulkan/backend.cpp
++++ b/runtime/src/gfx/vulkan/backend.cpp
+@@ -853,6 +853,28 @@ static bool has_extension(const std::vector<VkExtensionProperties> &es,
+   return std::any_of(es.begin(), es.end(),
+                      [&](auto &e) { return !strcmp(e.extensionName, name); });
+ }
++// Only the host TV queue runs at twice the guest rate. Never call swap(),
++// advance GX2, update input, or count a second emulated flip for a midpoint.
++bool begin_midpoint(Surface*);
++void end_midpoint();
++void release_motion();
++static std::atomic<int> panelHz{0};
++static std::atomic<uint64_t> tvPresents{0}, generatedPresents{0};
++static std::unique_ptr<Surface> history;
++static uint64_t scanFrame=0;
++static bool adjacent=false, scanSrgb=false;
++static bool double_output() {
++  static const bool enabled=[] {
++    const char* value=getenv("YWW_OUTPUT_FPS");
++    return value && !strcmp(value,"120");
++  }();
++  return enabled && panelHz.load()>=119;
++}
++static int wanted_mode(Screen& s) {
++  // FIFO spaces both submissions over separate refreshes; mailbox may discard the first.
++  return &s==&R.tv && double_output() ? kPresentFifo : effective_present_mode();
++}
++
+ static void make_swapchain(Screen &s) {
+   vk_check(vkDeviceWaitIdle(R.device), "resize device idle");
+   VkSurfaceCapabilitiesKHR caps;
+@@ -976,7 +998,7 @@ static void make_swapchain(Screen &s) {
+       offeredNames += std::string(offeredNames.empty() ? "" : ", ") + present_mode_name(m);
+     }
+   if (&s == &R.tv) set_present_modes_offered(offered);
+-  const int wanted = effective_present_mode();
++  const int wanted = wanted_mode(s);
+   const int chosen = offered >> wanted & 1 ? wanted : kPresentFifo;
+   ci.presentMode = kModes[chosen];
+   if (chosen != s.presentMode || wanted != s.presentWanted)
+@@ -1075,7 +1097,7 @@ static VkSemaphore new_semaphore() {
+   vk_check(vkCreateSemaphore(R.device, &si, nullptr, &sem), "create presentation semaphore");
+   return sem;
+ }
+-static void present(Screen &s) {
++static void present(Screen &s, bool generated=false) {
+ #ifdef __ANDROID__
+   if (&s == &R.tv && s.window) {
+     if (surfaceRecreate.exchange(false))
+@@ -1086,7 +1108,7 @@ static void present(Screen &s) {
+ #endif
+   // Presentation changed (settings overlay): a new swapchain, as for a resize (also for a window that
+   // is not shown right now, so the next frame it shows uses the new mode)
+-  if (s.window && s.swapchain && s.presentWanted != effective_present_mode())
++  if (s.window && s.swapchain && s.presentWanted != wanted_mode(s))
+     make_swapchain(s);
+   if (!s.window || !s.visible || s.width <= 0 || s.height <= 0 || !s.scan ||
+       !s.scan->image)
+@@ -1251,6 +1273,10 @@ static void present(Screen &s) {
+   else
+     vk_check(pr, "present scan buffer");
+ #endif
++  if (&s==&R.tv && (pr==VK_SUCCESS || pr==VK_SUBOPTIMAL_KHR)) {
++    ++tvPresents;
++    if(generated)++generatedPresents;
++  }
+   if (!async)
+     vk_check(timed_call(timing.idle, [&] { return vkQueueWaitIdle(R.queue); }, rprof::kWaitGpu),
+              "present completion");
+@@ -1315,6 +1341,18 @@ void copy_to_scan(uint32_t cb, uint32_t target) {
+   }
+   if (!src)
+     return;
++  if (&s==&R.tv && frame!=scanFrame) {
++    // Rotate only on the first copy. Multiple TV copies in one game frame
++    // must not overwrite the previous endpoint. Both images stay on the GPU.
++    adjacent=double_output() && scanFrame+1==frame && scanSrgb==s.srgb.load();
++    scanFrame=frame;
++    scanSrgb=s.srgb.load();
++    if(double_output())s.scan.swap(history);
++    else if(history) {
++      destroy_surface_image(history.get());
++      history.reset();
++    }
++  }
+   if (!s.scan || s.scan->extent.width != src->extent.width ||
+       s.scan->extent.height != src->extent.height ||
+       s.scan->fmt.pixel != src->fmt.pixel) {
+@@ -1395,6 +1433,25 @@ void swap() {
+     sampled[0] = record_signature(0, *drcScan, R.drc.srgb.load());
+     sampled[1] = sampled[0] && tvScan && record_signature(1, *tvScan, R.tv.srgb.load());
+   }
++  using Clock=std::chrono::steady_clock;
++  static Clock::time_point lastSwap{};
++  const auto now=Clock::now();
++  const auto gap=now-lastSwap;
++  lastSwap=now;
++  // Don't interpolate a capture, resize, pause, missing copy or format change.
++  // The first frame after any discontinuity seeds the next pair.
++  if (double_output() && adjacent && scanFrame==R.frame+1 &&
++      tvScan && history && history->image && R.tv.visible && R.tv.window &&
++      R.tv.width>0 && R.tv.height>0 && !R.tv.resize && R.tv.swapchain &&
++      R.tv.presentMode==kPresentFifo && !present_capture_requested() &&
++      !overlay::captures() && plan.tv.w>0 && plan.tv.h>0 &&
++      gap<std::chrono::milliseconds(28) &&
++      history->extent.width==tvScan->extent.width &&
++      history->extent.height==tvScan->extent.height &&
++      history->fmt.pixel==tvScan->fmt.pixel && begin_midpoint(history.get())) {
++    present(R.tv,true);
++    end_midpoint();
++  }
+   present(R.tv);
+   if (plan.drc_window)
+     present(R.drc);
+@@ -2211,6 +2268,9 @@ void save_renderer_caches() {
+   finish_stream_output();
+   flush();  // collect buffers held by the final vertex consumers before releasing the pool
+   reset_feedback_images();
++  if(history)destroy_surface_image(history.get());
++  history.reset();
++  release_motion();
+   wait_idle();
+   destroy_gpu_timestamp_queries();
+   vk::save_shader_cache();
+@@ -2472,6 +2532,7 @@ static bool close_request(const SDL_Event& event) {
+ void run_main_loop() {
+   auto titleTime = std::chrono::steady_clock::now();
+   uint64_t titleFrames = gx2::flips_presented();
++  uint64_t titlePresents=tvPresents.load(), titleGenerated=generatedPresents.load();
+   // Deterministic shutdown hook for cache durability tests.
+   const char* exitAt=getenv("WWHD_EXIT_AT_FRAME");
+   const uint64_t exitFrame=exitAt ? std::strtoull(exitAt,nullptr,10) : 0;
+@@ -2514,6 +2575,10 @@ void run_main_loop() {
+     if (now - polled >= std::chrono::milliseconds(500) || polled == now) {
+       polled = now;
+       display_rate::poll(R.tv.window);
++      // WWHD_DISPLAY_HZ is intentionally fixed at 60 for guest pacing.
++      auto id=SDL_GetDisplayForWindow(R.tv.window);
++      auto* panel=id?SDL_GetCurrentDisplayMode(id):nullptr;
++      panelHz.store(panel?int(panel->refresh_rate+0.5f):0);
+     }
+     if (elapsed >= 0.5) {
+       uint64_t frames = gx2::flips_presented();
+@@ -2528,6 +2593,15 @@ void run_main_loop() {
+           mode ? " · " : "", mode ? interp::mode_name() : "",
+           double(requested_res_scale()), fxaa_enabled() ? " · FXAA" : "");
+       if (gx2::uncapped()) std::strncat(title, " · UNCAPPED (debug)", sizeof title - std::strlen(title) - 1);
++      const uint64_t total=tvPresents.load(), generated=generatedPresents.load();
++      if(double_output()) {
++        std::snprintf(title,sizeof title,
++          "YWW Vulkan | %.1f guest | %.1f presents/s (%.1f generated) | %d Hz",
++          double(frames-titleFrames)/elapsed,double(total-titlePresents)/elapsed,
++          double(generated-titleGenerated)/elapsed,panelHz.load());
++      }
++      titlePresents=total;
++      titleGenerated=generated;
+       SDL_SetWindowTitle(R.tv.window, title);
+       titleFrames = frames;
+       titleTime = now;
+diff --git a/runtime/src/gfx/vulkan/present.cpp b/runtime/src/gfx/vulkan/present.cpp
+index 85149cb293e52d23c89bd756616f814b90dd62bf..7cad756d294b5bfbb9f5b8fb13ed16153c687231 100644
+--- a/runtime/src/gfx/vulkan/present.cpp
++++ b/runtime/src/gfx/vulkan/present.cpp
+@@ -24,9 +24,11 @@ void main() {
+ )glsl";
+ const char* fragmentSource = R"glsl(#version 450
+ layout(set=0,binding=0) uniform sampler2D image;
++layout(set=0,binding=1) uniform sampler2D previousImage;
++layout(set=0,binding=2) uniform sampler2D motionField;
+ layout(location=0) in vec2 uv;
+ layout(location=0) out vec4 result;
+-layout(push_constant) uniform Params { int aa; int conv; float sharp; float foot; float alpha; } params;
++layout(push_constant) uniform Params { int aa; int conv; float sharp; float foot; float alpha; int passId; } params;
+ float luma(vec3 c) { return dot(c,vec3(0.299,0.587,0.114)); }
+ vec3 fxaa(vec2 at) {
+  vec2 rcp=1.0/vec2(textureSize(image,0));
+@@ -49,14 +51,55 @@ vec3 toLinear(vec3 c) {
+ vec3 toSrgb(vec3 c) {
+  return mix(1.055*pow(c,vec3(1.0/2.4))-0.055,c*12.92,lessThanEqual(c,vec3(0.0031308)));
+ }
++// Vectors store half the displacement in 720p pixels. Match patches
++// symmetrically around the output location, in a quarter-size field.
++float cost(vec2 p, vec2 v, vec2 px) {
++ float e=0.0;
++ for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x) {
++  vec2 q=p+vec2(x,y)*1.5*px;
++  vec3 d=textureLod(previousImage,q-v*px,0.0).rgb-textureLod(image,q+v*px,0.0).rgb;
++  e+=dot(abs(d),vec3(0.3333333));
++ }
++ return e/9.0;
++}
++vec4 estimate(vec2 p,vec2 px) {
++ vec2 v=vec2(0.0);
++ float base=cost(p,v,px),best=base;
++ if(base>0.004) {
++  for(float stepSize=4.0;stepSize>=0.5;stepSize*=0.5) {
++   vec2 center=v;
++   for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x) {
++    if(x==0&&y==0)continue;
++    vec2 trial=center+vec2(x,y)*stepSize;
++    float e=cost(p,trial,px)+0.0007*length(trial);
++    if(e<best){best=e;v=trial;}
++   }
++  }
++ }
++ float confidence=(1.0-smoothstep(0.035,0.12,best))*smoothstep(0.0,0.025,base-best);
++ return vec4((128.0+16.0*v*confidence)/255.0,confidence,1.0);
++}
++vec3 midpoint(vec2 p,vec2 px) {
++ vec3 f=textureLod(motionField,p,0.0).rgb;
++ vec2 d=((f.rg*255.0-128.0)/max(1.0,16.0*f.b))*px;
++ vec3 a=textureLod(previousImage,p-d,0.0).rgb;
++ vec3 b=textureLod(image,p+d,0.0).rgb;
++ vec3 current=textureLod(image,p,0.0).rgb;
++ // Reject disocclusions and cuts instead of cross-fading unrelated pixels.
++ float trust=smoothstep(0.0,0.45,f.b)*(1.0-smoothstep(0.08,0.32,length(a-b)));
++ return mix(current,0.5*(a+b),trust);
++}
+ void main() {
++ vec2 px=1.0/vec2(1280.0,720.0);
++ if(params.passId==1){result=estimate(uv,px);return;}
+  vec2 size=vec2(textureSize(image,0)),at=uv;
+  if(params.sharp>1.0) {
+   vec2 t=at*size-0.5,i=floor(t),f=t-i;
+   f=clamp((f-0.5)*params.sharp+0.5,0.0,1.0);at=(i+f+0.5)/size;
+  }
+  vec3 c;
+- if(params.aa!=0)c=fxaa(at);
++ if(params.passId==2)c=midpoint(uv,px);
++ else if(params.aa!=0)c=fxaa(at);
+  else if(params.foot>1.25) {
+   vec2 d=0.25*min(params.foot,4.0)/size;
+   c=0.25*(texture(image,at+vec2(-d.x,-d.y)).rgb+texture(image,at+vec2(d.x,-d.y)).rgb+
+@@ -75,7 +118,7 @@ layout(push_constant) uniform Params { vec4 color; } params;
+ void main() { result=params.color; }
+ )glsl";
+ struct PresentRect { float x,y,width,height,scale; };
+-struct PresentParams { int32_t aa,conv; float sharp,foot; float alpha=1,pad[3]{}; };
++struct PresentParams { int32_t aa,conv; float sharp,foot; float alpha=1; int32_t passId=0; float pad[2]{}; };
+ static_assert(sizeof(PresentParams)==32);
+ PresentRect present_rect(VkExtent3D source,VkExtent2D target,int filter) {
+  float scale=std::min(float(target.width)/source.width,float(target.height)/source.height);
+@@ -139,8 +182,9 @@ void ensure_resources() {
+   throw std::runtime_error("Vulkan presentation resources must be reset before device replacement");
+  resources.device=R.device;
+  if(!resources.descriptors) {
+-  VkDescriptorSetLayoutBinding binding{0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};
+-  VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};ci.bindingCount=1;ci.pBindings=&binding;
++  VkDescriptorSetLayoutBinding bindings[3]{};
++  for(uint32_t i=0;i<3;++i)bindings[i]={i,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};
++  VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};ci.bindingCount=3;ci.pBindings=bindings;
+   vk_check(vkCreateDescriptorSetLayout(R.device,&ci,nullptr,&resources.descriptors),"presentation descriptors");
+  }
+  if(!resources.layout) {
+@@ -232,9 +276,12 @@ bool sampleable(const Surface& source) {
+ }
+ // draw the quads into `view` (cleared to black first); `layout` is the target image's current layout
+ void compose(VkImage image,VkImageView view,VkImageLayout& layout,VkExtent2D extent,VkFormat format,
+-             const std::vector<ComposeQuad>& quads,VkImageLayout finalLayout,int filter,bool fxaa,ImDrawData* overlay=nullptr) {
++             const std::vector<ComposeQuad>& quads,VkImageLayout finalLayout,int filter,bool fxaa,ImDrawData* overlay=nullptr,
++             Surface* previous=nullptr,Surface* field=nullptr) {
+  end_encoder();
+  if(overlay)overlay_prepare(overlay);
++ if(previous)transition_image(previous,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT);
++ if(field)transition_image(field,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT);
+  for(auto& q:quads)
+   if(q.image)transition_image(q.image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT);
+  auto cmd=command_buffer();VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};barrier.oldLayout=layout;barrier.newLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+@@ -262,14 +309,24 @@ void compose(VkImage image,VkImageView view,VkImageLayout& layout,VkExtent2D ext
+   VkDescriptorSet set;VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};allocation.descriptorPool=R.descriptorPool;allocation.descriptorSetCount=1;allocation.pSetLayouts=&resources.descriptors;
+   vk_check(vkAllocateDescriptorSets(R.device,&allocation,&set),"presentation descriptor set");
+   const bool linear=linear_filtering(q.image->fmt.pixel);
+-  VkDescriptorImageInfo info{linear?resources.linear:resources.nearest,q.image->view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};write.dstSet=set;write.dstBinding=0;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;write.pImageInfo=&info;
+-  vkUpdateDescriptorSets(R.device,1,&write,0,nullptr);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,resources.layout,0,1,&set,0,nullptr);
++  bool generate=previous && q.image==R.tv.scan.get();
++  Surface* inputs[]={q.image,generate?previous:q.image,generate&&field?field:q.image};
++  VkDescriptorImageInfo infos[3]{};
++  VkWriteDescriptorSet writes[3]{};
++  for(uint32_t i=0;i<3;++i) {
++   infos[i]={linear?resources.linear:resources.nearest,inputs[i]->view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
++   auto& w=writes[i];w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;w.dstSet=set;w.dstBinding=i;
++   w.descriptorCount=1;w.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;w.pImageInfo=&infos[i];
++  }
++  vkUpdateDescriptorSets(R.device,3,writes,0,nullptr);
++  vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,resources.layout,0,1,&set,0,nullptr);
+   // target pixels per source texel, as the Metal composition (display.mm draw_image)
+   const float scale=std::min(q.box.w/q.image->extent.width,q.box.h/q.image->extent.height);
+   // sRGB texture views decode on sampling; the scan flag also identifies linear
+   // scan values held in a UNORM image. sRGB targets encode shader linear output.
+   const bool sourceLinear=q.sourceLinear||srgb_format(q.image->fmt.pixel);
+   auto params=present_params(fxaa&&linear,filter,scale,sourceLinear,targetLinear);params.alpha=q.alpha;
++  if(generate)params.passId=field?2:1;
+   vkCmdPushConstants(cmd,resources.layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(params),&params);vkCmdDraw(cmd,3,1,0,0);
+  }
+  if(overlay)overlay_draw(overlay,cmd,format,extent,targetLinear);  // settings overlay on top
+@@ -331,6 +388,31 @@ std::vector<ComposeQuad> screen_quads(Screen& screen,VkExtent2D target,int& filt
+  return quads;
+ }
+ 
++namespace {
++Surface motion;
++Surface* midpointSource=nullptr;
++}
++void release_motion() {
++ midpointSource=nullptr;
++ destroy_surface_image(&motion);
++}
++void end_midpoint() { midpointSource=nullptr; }
++bool begin_midpoint(Surface* previous) {
++ auto it=resources.screens.find(&R.tv);
++ if(it==resources.screens.end()||!it->second.drawable||!sampleable(*previous)||
++    !linear_filtering(previous->fmt.pixel)||!sampleable(*R.tv.scan))return false;
++ if(!motion.image) {
++  motion.width=320;motion.height=180;motion.format=0x1a;
++  motion.fmt=format_info(motion.format,false);
++  create_surface_image(&motion,true,VkExtent3D{320,180,1});
++ }
++ ComposeQuad q;q.image=R.tv.scan.get();q.box={0,0,320,180};
++ compose(motion.image,motion.view,motion.layout,{320,180},motion.fmt.pixel,
++         {q},VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,0,false,nullptr,previous);
++ midpointSource=previous;
++ return true;
++}
++
+ bool draw_present_screen(Screen& screen,uint32_t imageIndex) {
+  auto found=resources.screens.find(&screen);
+  if(found==resources.screens.end()||!found->second.drawable) {
+@@ -358,7 +440,8 @@ bool draw_present_screen(Screen& screen,uint32_t imageIndex) {
+  if(fxaa_enabled()&&!linear)throw std::runtime_error("FXAA requires linear scan-buffer filtering");
+  int filter=0;auto quads=screen_quads(screen,screen.swapExtent,filter);
+  compose(screen.images.at(imageIndex),found->second.views.at(imageIndex),screen.layouts.at(imageIndex),screen.swapExtent,screen.swapFormat,
+-         quads,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,filter,fxaa_enabled(),&screen==&R.tv?overlayDraw:nullptr);
++         quads,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,filter,fxaa_enabled(),&screen==&R.tv?overlayDraw:nullptr,
++         midpointSource,midpointSource?&motion:nullptr);
+  return true;
+ }
+ 
+diff --git a/runtime/src/interp.cpp b/runtime/src/interp.cpp
+index 69588d7963db41d492414510c2aa5ad17bed9b06..e77cae3105b49f9b635695ac4ac871fba5f1a89d 100644
+--- a/runtime/src/interp.cpp
++++ b/runtime/src/interp.cpp
+@@ -82,10 +82,10 @@ void set_display_hz(int hz) {
+ }
+ void set_present_vsync(bool) {}
+ 
+-// gx2_core.cpp's virtual vsync: N+1 presents per step. At 60 fps the game's interval (2 vsyncs) is halved; at
+-// 120/240 fps the virtual vsync also ticks 2/4 times per vsync.
+-uint32_t effective_swap_interval(uint32_t game) { return g_on ? (game > 1 ? game / 2 : 1) : game; }
+-int vsync_rate() { return g_on ? frames_per_step() / 2 : 1; }
++// YWW has no TP draw-only passes. The host may synthesize a midpoint,
++// but guest timing must also survive saved settings and hotkeys.
++uint32_t effective_swap_interval(uint32_t game) { return game; }
++int vsync_rate() { return 1; }
+ 
+ // logic steps so far (test scenarios and profiles run on game time): one per logic pass's swap
+ static std::atomic<uint64_t> g_steps{0};
