@@ -25,9 +25,94 @@ static int enabled(const char *key, const char *expected) {
     return value && !strcmp(value, expected);
 }
 
+// The JP task dispatcher invokes the player's update at 02BD7C84.
+// A callback address alone is insufficient: actors share methods, and a
+// method can be entered from update, draw and maintenance dispatchers.
+enum { SLOT_COUNT = 2048, PLAYER = 0x028F5C9C, DRAW = 0x02BD89A0, UPDATE_LR = 0x02BD7C88 };
+typedef struct {
+    uint32_t pc, object, frame, result;
+    unsigned streak, blocked, ran_full;
+} Task;
+static _Thread_local Task slots[SLOT_COUNT];
+static _Thread_local Task *current_task;
+static _Thread_local int world_tick;
+static atomic_uint paired, passed, protected, overflow;
+static atomic_int task_mode, task_log, pair_enabled;
+static atomic_uint task_reports;
+static _Thread_local int in_player;
+
+
+// Direct import arguments in the translated C call this barrier. Never
+// suppress a task observed to enter graphics, input, I/O or OS services.
+Cpu *yww_host_call(Cpu *c) {
+    if (current_task) current_task->blocked |= 1;
+    return c;
+}
+
+static Task *lookup(uint32_t pc, uint32_t object, unsigned frame) {
+    unsigned start = ((pc >> 2) * 2654435761u) ^ (object >> 4);
+    Task *free_slot = NULL;
+    for (unsigned i = 0; i < 16; ++i) {
+        Task *t = &slots[(start + i) % SLOT_COUNT];
+        if (t->pc == pc && t->object == object) return t;
+        if (!free_slot && (!t->pc || frame-t->frame > 2)) free_slot = t;
+    }
+    if (free_slot) *free_slot = (Task){.pc=pc, .object=object};
+    return free_slot;
+}
+
+static void dispatch_world(Cpu *c) {
+    unsigned frame = atomic_load(&swaps_seen), step = atomic_load(&phase);
+    Task *t = lookup(c->pc, c->r[3], frame);
+    if (!t) {
+        ++overflow;
+        __real_ppc_dispatch(c);
+        return;
+    }
+    if (frame-t->frame != 1) {
+        t->streak = 0;
+        t->ran_full = 0;
+        if (frame == t->frame && frame) t->blocked |= 2;
+    }
+    t->frame = frame;
+    if (step == 2 && t->ran_full && !t->blocked && !atomic_load(&returning)) {
+        // Only a matching second half may consume the first half's result.
+        // Callback results other than stable zero/self never qualify.
+        t->ran_full = 0;
+        c->r[3] = t->result;
+        ++paired;
+        return;
+    }
+    t->ran_full = atomic_load(&pair_enabled) && step == 1 && t->streak >= 2 && !t->blocked && !atomic_load(&returning);
+    world_tick = t->ran_full;
+    current_task = t;
+    __real_ppc_dispatch(c);
+    current_task = NULL;
+    world_tick = 0;
+    if ((c->r[3] && c->r[3] != t->object) ||
+        (t->streak && t->result != c->r[3]) || frame != atomic_load(&swaps_seen))
+        t->blocked |= 4;
+    t->result = c->r[3];
+    if (t->streak < 3) ++t->streak;
+    ++passed;
+    if (t->blocked) ++protected;
+    if (atomic_load(&task_log) && (t->streak == 2 || (step == 1 && frame % 120 < 2))
+        && atomic_fetch_add(&task_reports, 1) < 128)
+        fprintf(stderr,"[yww-task] frame=%u pc=%08x actor=%08x blocked=%u full=%u\n",
+                frame,t->pc,t->object,t->blocked,t->ran_full && !t->blocked);
+}
+
 void __wrap_ppc_dispatch(Cpu *c) {
-    if (c->pc == 0x02BD89A0) atomic_fetch_add(&draws, 1);
-    if (c->pc != 0x028F5C9C || c->lr != 0x02BD7C88 || !c->r[3]) {
+    if (c->pc == DRAW) atomic_fetch_add(&draws, 1);
+    // Keep schedulers and their children together at the original dispatch cadence.
+    if (current_task && (c->pc == DRAW || c->lr == UPDATE_LR))
+        current_task->blocked |= 8;  // scheduler or draw container
+    if (atomic_load(&task_mode) && c->lr == UPDATE_LR && c->pc && c->r[3] &&
+        c->pc != PLAYER && c->pc != DRAW && !current_task && !in_player) {
+        dispatch_world(c);
+        return;
+    }
+    if (c->pc != PLAYER || c->lr != UPDATE_LR || !c->r[3]) {
         __real_ppc_dispatch(c);
         return;
     }
@@ -37,7 +122,9 @@ void __wrap_ppc_dispatch(Cpu *c) {
     body = ld32(object + 0x59c);
     atomic_store(&first_player, controller && body ? object : 0);
     atomic_fetch_add(&players, 1);
+    ++in_player;
     __real_ppc_dispatch(c);
+    --in_player;
     if (atomic_load(&trace)) {
         struct timespec t;
         clock_gettime(CLOCK_MONOTONIC, &t);
@@ -59,12 +146,13 @@ double yww_dt(uint32_t owner) {
     return owner && owner == controller && atomic_load(&phase) ? 0.5 : 1.0;
 }
 int yww_skip_action(uint32_t lr) {
-    return lr == 0x02431B08 && atomic_load(&phase) == 2;
+    return !world_tick && lr == 0x02431B08 && atomic_load(&phase) == 2;
 }
 void yww_request(uint32_t lr, uint32_t handle, uint32_t request) {
     if (!atomic_load(&phase)) return;
     int player = (lr == 0x028FFE78 || lr == 0x028FFE98) && body && body == handle;
-    int enemy = lr == 0x0249681C || lr == 0x0249683C;
+    // A paired actor already gets one complete update per two guest swaps.
+    int enemy = !world_tick && (lr == 0x0249681C || lr == 0x0249683C);
     if (!player && !enemy) return;
     // Scale the copied X/Y request once, before terrain resolution.
     stf32(request + 0x53c, ldf32(request + 0x53c) * 0.5);
@@ -75,6 +163,11 @@ void __wrap__ZN6interp9step_doneEv(void) {
     static int requested = -1;
     if (requested < 0) {
         requested = enabled("YWW_NATIVE_RATE", "120");
+        int log_tasks = enabled("YWW_TRACE_TASKS", "1");
+        int pair_tasks = requested && !enabled("YWW_WORLD_TASKS", "0");
+        atomic_store(&pair_enabled, pair_tasks);
+        atomic_store(&task_mode, log_tasks || pair_tasks);
+        atomic_store(&task_log, log_tasks);
         atomic_store(&trace, enabled("YWW_TRACE_MOTION", "1"));
     }
     ++swaps_seen;
@@ -102,6 +195,13 @@ void __wrap__ZN6interp9step_doneEv(void) {
         if (elapsed > 0.0)
             fprintf(stderr,"[yww-native] target=%u player/s=%.2f draw/s=%.2f swap/s=%.2f next=%u\n",
                     old ? 120 : 60, updates/elapsed, roots/elapsed, swaps/elapsed, next ? 120 : 60);
+        if (atomic_load(&task_mode)) {
+            atomic_store(&task_reports, 0);
+            unsigned ran = atomic_exchange(&passed, 0), held = atomic_exchange(&paired, 0);
+            unsigned keep = atomic_exchange(&protected, 0), missed = atomic_exchange(&overflow, 0);
+            fprintf(stderr, "[yww-world] ran=%u paired=%u protected=%u overflow=%u\n",
+                    ran, held, keep, missed);
+        }
         last = now;
         swaps = updates = roots = 0;
     }

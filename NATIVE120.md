@@ -2,6 +2,27 @@
 
 This single-player Linux experiment ports the [motion benchmark](https://github.com/cat99sky/twilight-princess-hd-recomp/pull/7) and [playable build](https://github.com/cat99sky/steamos/blob/main/scripts/yww/build-playable120.py) to a fresh source build. Track acceptance in [SteamOS #144](https://github.com/cat99sky/steamos/issues/144). Use the [normal build requirements](docs/BUILD.md) and a GNU-compatible ELF linker with --wrap. The normal build and its build marker stay separate.
 
+## One-session comparison
+
+Use an existing save directory. Replace GAME and SAVE with actual paths. Omit --save SAVE to use the launcher's default save if it exists.
+
+```sh
+python3 yww.py build GAME --native120
+python3 compare_native120.py GAME --save SAVE
+```
+
+The helper makes two private copies under .build/comparisons, runs the same executable at 60 and 120 in sequence, and saves 60.log, 120.log and summary.txt. Close each run normally after playing the same route. Copies preserve progress, but enemy random choices and manually timed input can differ. Diagnostic logging can affect frame times. Only the logs and summary are useful for review. Keep the save copies private.
+
+## Experimental world task cadence
+
+The JP v32 player callback is observed at the dispatch site returning to 02BD7C88. The experiment tests whether other objects updated through this site can retain a 60 Hz cadence while the player and draw root run at 120. It keys on thread, callback and object, requires two consecutive observations with a stable zero or self return in r3, then executes one complete update for each pair. The second dispatch reuses the observed r3. The collision helper leaves enemy displacement at full scale during that complete update to avoid applying the half step twice.
+
+A host import, nested scheduler, draw root, repeated dispatch in one exchange or changed result disqualifies a task. A missing pair, table overflow or unrecognized call site passes through. YWW_WORLD_TASKS=0 on a direct --native120 launch disables this experiment while keeping the player substeps. The comparison helper explicitly enables it. YWW_TRACE_TASKS=1 adds bounded samples to both logs.
+
+This is a scheduling heuristic. A stable return does not establish callback semantics or predict future side effects. The available traces do not identify the actual camera, animation or global timer PCs. Updates within paired tasks advance at 60 Hz and can show 60 Hz motion. Nested player animation, other call sites, protected actors and frame counters outside these tasks may still advance too fast. Wall-clock, OS and audio time are unchanged. Do not infer complete coverage from the number of paired calls.
+
+The [yww-world] line counts executed, paired (second half omitted), protected and overflow events. A zero paired count in active 120 Hz gameplay means no world correction was observed. The [yww-task] blocked mask uses 1 for imports, 2 for duplicate calls, 4 for return or frame changes and 8 for nested dispatch or draw. Sampled PCs in summary.txt are candidates, not proof of a particular subsystem. Compare camera scroll against fixed landmarks, idle and flutter cycles, multiple enemy patrols and a timed effect against wall time. Report stalls, skipped events or speed changes along with the scene and logs.
+
 ## Run a comparison
 
 Use a 120 Hz or faster display, disable external frame generation and remove any 60 fps compositor cap. GAME is the extracted JP v32 directory. Use two independent copies of the same save for comparisons. These example paths start empty unless populated. With an existing save, copy its directory to each path before the first run. The default save is shared with the normal launcher if --save is omitted.

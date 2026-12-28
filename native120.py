@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Apply the JP v32 substep experiment to freshly translated, local C units."""
 from pathlib import Path
+import re
 
 # Correspond to the Linux Itanium ABI references in gx2_core.cpp.
 WRAPS = ("ppc_dispatch", "_ZN6interp9step_doneEv", "_ZN6interp10vsync_rateEv",
@@ -61,6 +62,30 @@ def transform(body, name):
     return body
 
 
+def guard_imports(directory):
+    """Mark imported calls without changing tail calls or weak import definitions."""
+    header = (directory / "funcs.h").read_text()
+    symbols = sorted(set(re.findall(r"^void (imp_\w+)\(Cpu\* c\);$", header, re.M)))
+    if not symbols:
+        raise ValueError("Missing JP v32 import declarations")
+    # Keep the original call expression (including MUSTTAIL) intact. Macro
+    # arguments are evaluated once. Only numbered code units include this file.
+    guards = ['#include "funcs.h"', 'extern Cpu *yww_host_call(Cpu *);']
+    guards += [f"#define {sym}(cpu) {sym}(yww_host_call(cpu))" for sym in symbols]
+    (directory / "yww_import_guard.h").write_text("\n".join(guards) + "\n")
+    # The translator's indirect import table also holds plain function pointers.
+    # Mark these calls through typed thunks instead of changing import bodies.
+    table = directory / "table.c"
+    src = table.read_text()
+    thunks = ['extern Cpu *yww_host_call(Cpu *);']
+    for sym in symbols:
+        if ", " + sym + "}," not in src:
+            raise ValueError(f"Missing import table entry: {sym}")
+        src = src.replace(", " + sym + "},", ", yww_guard_" + sym + "},")
+        thunks.append(f"static void yww_guard_{sym}(Cpu *c) {{ {sym}(yww_host_call(c)); }}")
+    table.write_text(once(src, '#include "funcs.h"', '#include "funcs.h"\n' + "\n".join(thunks)))
+
+
 def install(directory):
     pending = {}
     found = set()
@@ -82,6 +107,12 @@ def install(directory):
             pending[path] = once(source, '#include "funcs.h"', '#include "funcs.h"\n' + DECL)
     if found != names:
         raise ValueError(f"Missing JP v32 functions: {sorted(names-found)}")
-    for path, source in pending.items():
+    guard_imports(directory)
+    for path in sorted(directory.glob("code_[0-9]*.c")):
+        source = pending[path] if path in pending else path.read_text()
+        if "imp_" in source:
+            source = once(source, '#include "funcs.h"', '#include "yww_import_guard.h"')
+        elif path not in pending:
+            continue
         path.write_text(source)
     (directory / "code_yww_native.c").write_bytes(Path(__file__).with_suffix(".c").read_bytes())
