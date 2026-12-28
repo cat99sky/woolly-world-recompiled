@@ -22,6 +22,10 @@ The original SteamOS development builds used a Fedora build environment. The gam
 3. `python3 yww.py build GAME` performs both checks and recompiles the local executable. It stages the translator without the Zelda-specific hooks. The runtime contains weak stand-ins for Zelda-only linkage. The game executable is `.build/jp-v32/cmake/wwhd`; the filename is inherited from upstream.
 4. `python3 yww.py run GAME` verifies the input again, sets the RPX name and Pro Controller mode, and starts the locally built binary. Saves default to `$XDG_DATA_HOME/woolly-world-recompiled/save` or `~/.local/share/woolly-world-recompiled/save`. For a separate save, append `--save /path/to/test/save`.
 
+### High-refresh displays
+
+Keep your monitor at its usual refresh rate. Launch with `python3 yww.py run` to cap the runtime's virtual display at 60 Hz and disable inherited uncapped flags. The shared 120/240 fps modes rely on draw-only passes that this game does not implement. Running the binary directly bypasses the launcher guard. Leave interpolation, debug uncapped mode and turbo off in the runtime settings.
+
 The launcher checks the runtime tree recorded at build time before starting the game. Run the build command after updating the driver. Runtime settings and caches live under a sibling directory named `runtime` next to the save directory. This keeps other games’ settings and mod profiles separate.
 
 For Steam Game Mode, add the system Python 3 executable as a non-Steam game and set the launch arguments to the absolute path to `yww.py`, then `run`, then the absolute game directory. Quote paths that contain spaces. For instance:
