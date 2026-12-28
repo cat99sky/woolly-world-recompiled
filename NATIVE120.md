@@ -17,7 +17,11 @@ The helper makes two private copies under .build/comparisons, runs the same exec
 
 The JP v32 player callback is observed at the dispatch site returning to 02BD7C88. The experiment tests whether other objects updated through this site can retain a 60 Hz cadence while the player and draw root run at 120. It keys on thread, callback and object, requires two consecutive observations with a stable zero or self return in r3, then executes one complete update for each pair. The second dispatch reuses the observed r3. The collision helper leaves enemy displacement at full scale during that complete update to avoid applying the half step twice.
 
+The translator recognizes JP v32 member-function adapters by their instruction sites and both indirect tail exits. These adapters forward to the actual callback without changing LR. Resolve the adapter every time and track the destination PC and adjusted actor pointer. Tracking the adapter itself misclassified the forwarding call as a nested scheduler and prevented pairing on hardware.
+
 A host import, nested scheduler, draw root, repeated dispatch in one exchange or changed result disqualifies a task. A missing pair, table overflow or unrecognized call site passes through. YWW_WORLD_TASKS=0 on a direct --native120 launch disables this experiment while keeping the player substeps. The comparison helper explicitly enables it. YWW_TRACE_TASKS=1 adds bounded samples to both logs.
+
+On SteamOS in World 1-1, the corrected build reached 119.88 player callbacks and draw roots per second with nonzero paired counts. A standing jump with equal hold time landed about 40 ms later than the 60 Hz control. Enemy paths varied between runs. These results cover one segment only.
 
 This is a scheduling heuristic. A stable return does not establish callback semantics or predict future side effects. The available traces do not identify the actual camera, animation or global timer PCs. Updates within paired tasks advance at 60 Hz and can show 60 Hz motion. Nested player animation, other call sites, protected actors and frame counters outside these tasks may still advance too fast. Wall-clock, OS and audio time are unchanged. Do not infer complete coverage from the number of paired calls.
 

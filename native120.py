@@ -86,12 +86,38 @@ def guard_imports(directory):
     table.write_text(once(src, '#include "funcs.h"', '#include "funcs.h"\n' + "\n".join(thunks)))
 
 
+def forwarders(source):
+    """Recognize JP member-call adapters without depending on unit numbers."""
+    for match in re.finditer(r"^void f_([0-9A-F]{8})\(Cpu\* __restrict c\) \{\n(.*?)^\}",
+                             source, re.M | re.S):
+        name, body = match.groups()
+        if body.count("MUSTTAIL return ppc_dispatch(c);") != 2 or "c->lr =" in body:
+            continue
+        # Both exits tail-call through CTR with the scheduler's original LR.
+        start = int(name, 16)
+        markers = ((0, "7C6C1B78"), (4, "A80C000A"), (8, "816C0004"),
+                   (0x14, "7C6B4A14"), (0x24, "4E800420"),
+                   (0x3c, "7D6903A6"), (0x40, "4E800420"))
+        if all(f"/* {start+offset:08X}: {word} */" in body for offset, word in markers):
+            yield name
+
+
+def emit_native(directory, adapters):
+    cases = "".join(f"        case 0x{name}u:\n" for name in sorted(adapters))
+    native = Path(__file__).with_suffix(".c").read_text()
+    code = cases + "            return 1;" if cases else ""
+    (directory / "code_yww_native.c").write_text(
+        once(native, "        /* YWW_FORWARDERS */", code))
+
+
 def install(directory):
     pending = {}
     found = set()
+    adapters = set()
     names = SITES.keys() | ENTRIES.keys()
     for path in sorted(directory.glob("code_[0-9]*.c")):
         source = path.read_text()
+        adapters.update(forwarders(source))
         if "yww_dt(" in source:
             raise ValueError("Regenerate clean JP v32 units before applying native steps")
         for name in sorted(names):
@@ -115,4 +141,4 @@ def install(directory):
         elif path not in pending:
             continue
         path.write_text(source)
-    (directory / "code_yww_native.c").write_bytes(Path(__file__).with_suffix(".c").read_bytes())
+    emit_native(directory, adapters)

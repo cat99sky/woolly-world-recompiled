@@ -102,6 +102,13 @@ static void dispatch_world(Cpu *c) {
                 frame,t->pc,t->object,t->blocked,t->ran_full && !t->blocked);
 }
 
+static int forwarder(uint32_t pc) {
+    switch (pc) {
+        /* YWW_FORWARDERS */
+        default: return 0;
+    }
+}
+
 void __wrap_ppc_dispatch(Cpu *c) {
     if (c->pc == DRAW) atomic_fetch_add(&draws, 1);
     // Keep schedulers and their children together at the original dispatch cadence.
@@ -109,7 +116,10 @@ void __wrap_ppc_dispatch(Cpu *c) {
         current_task->blocked |= 8;  // scheduler or draw container
     if (atomic_load(&task_mode) && c->lr == UPDATE_LR && c->pc && c->r[3] &&
         c->pc != PLAYER && c->pc != DRAW && !current_task && !in_player) {
-        dispatch_world(c);
+        // Resolve the member pointer on every tick. Only the destination
+        // has the actual actor in r3. Its tail dispatch keeps UPDATE_LR.
+        if (forwarder(c->pc)) __real_ppc_dispatch(c);
+        else dispatch_world(c);
         return;
     }
     if (c->pc != PLAYER || c->lr != UPDATE_LR || !c->r[3]) {
