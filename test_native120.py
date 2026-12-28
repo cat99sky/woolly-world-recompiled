@@ -31,6 +31,8 @@ class NativeTest(unittest.TestCase):
             seen.append(cmd[-3])
             stdout.write("[yww-native] target=120 player/s=119.8 draw/s=119.9 swap/s=119.9 next=120\n")
             stdout.write("[yww-world] ran=155 paired=50 protected=55 overflow=1\n")
+            if cmd[-3] == "--logic120":
+                stdout.write("[yww-global] logic=240 extra_draws=0 draw/s=119.88 swap/s=119.88 logic/s=119.88\n")
             stdout.write("[yww-task] frame=322 pc=02abcdef actor=000000ff blocked=0 full=1\n")
             return subprocess.CompletedProcess(cmd, 0)
 
@@ -44,6 +46,13 @@ class NativeTest(unittest.TestCase):
         self.assertEqual(summary.count("paired 50"), 2)
         self.assertIn("02abcdef", summary)
         self.assertIn("120  119.8  119.9  119.9", summary)
+        with patch.object(yww, "WORK", self.root / "full"), patch.object(yww, "verify"), \
+                patch("sys.argv", ["compare", "GAME", "--save", str(save), "--logic120"]), \
+                patch("subprocess.run", side_effect=run):
+            compare.main()
+        self.assertEqual(seen[-2:], ["--native60", "--logic120"])
+        summary = next((self.root / "full").rglob("summary.txt")).read_text()
+        self.assertIn("Logic/s min 119.88 max 119.88  extra draws 0", summary)
 
     def test_missing_unit(self):
         with self.assertRaisesRegex(ValueError, "Missing JP"):
@@ -68,6 +77,9 @@ class NativeTest(unittest.TestCase):
             self.assertEqual(env["YWW_GLOBAL_120"], "0")
             yww.run(self.root, self.root / "save", True, global120=True)
             self.assertEqual(launch.call_args.args[2]["YWW_GLOBAL_120"], "1")
+            self.assertEqual(launch.call_args.args[2]["YWW_LOGIC_120"], "0")
+            yww.run(self.root, self.root / "save", True, logic120=True)
+            self.assertEqual(launch.call_args.args[2]["YWW_LOGIC_120"], "1")
             yww.run(self.root, self.root / "save", True, True)
             self.assertEqual(launch.call_args.args[2]["YWW_NATIVE_RATE"], "60")
             for key in ("WWHD_INTERP", "WWHD_UNCAPPED", "WWHD_VK_UNCAPPED"):
@@ -88,9 +100,10 @@ class NativeTest(unittest.TestCase):
         (self.root / "code_099.c").write_text(
             '#include "funcs.h"\nvoid wait_for_host(Cpu *c) { imp_os_wait(c); }\n')
         lines = ['#include "funcs.h"']
-        for name in sorted(n.SITES.keys() | n.ENTRIES.keys()):
+        for name in sorted(n.SITES.keys() | n.ENTRIES.keys() | n.TIME_SITES.keys()):
             lines += [f"void f_{name}(Cpu* __restrict c) {{", f"    PPC_ENTER(0x{name}u);"]
             sites = [marker for marker, _ in n.SITES.get(name, ())]
+            sites.extend(dict.fromkeys(marker for marker, _ in n.TIME_SITES.get(name, ())))
             if name == "02312E74":
                 sites.append("02312ECC: 90EC0540")
             for marker in sites:
@@ -106,7 +119,11 @@ class NativeTest(unittest.TestCase):
         n.install(self.root)
         with self.assertRaisesRegex(ValueError, "Regenerate"):
             n.install(self.root)
-        self.assertEqual(unit.read_text().count("yww_dt(c->r[31])"), 11)
+        self.assertEqual(unit.read_text().count("yww_dt(c->r[31])"), 10)
+        self.assertEqual(unit.read_text().count("yww_counter_dt(c->r[31])"), 1)
+        self.assertEqual(unit.read_text().count("yww_tick()"), 5)
+        self.assertEqual(unit.read_text().count("yww_air_dt(c->r["), 8)
+        self.assertEqual(unit.read_text().count("+ yww_inc;"), 4)
         include = str(self.runtime / "runtime/include")
         self.assertIn("yww_guard_imp_os_wait", (self.root / "table.c").read_text())
         self.assertIn("yww_import_guard", (self.root / "code_099.c").read_text())
@@ -147,6 +164,12 @@ void ppc_dispatch(Cpu *);
 extern "C" {
 #include "ppc.h"
 double yww_dt(uint32_t);
+double yww_tick();
+double yww_air_dt(uint32_t);
+double yww_counter_dt(uint32_t);
+unsigned yww_player_unit(uint32_t);
+unsigned yww_state_step(uint32_t,uint32_t);
+unsigned state_units;
 void yww_request(uint32_t,uint32_t,uint32_t);
 float xy[2];
 unsigned calls, ticks, counts[10], fast, pairing;
@@ -201,11 +224,19 @@ void ppc_dispatch(Cpu *c) {
     }
     if (c->pc != 0x028F5C9C) return;
     ++calls;
-    assert(yww_dt(0x1000+0x4fc+0x28) == (!fast || calls<=2 ? 1.0 : 0.5));
+    bool normal = !fast || (calls<=2 && yww_tick()==1.0);
+    const unsigned owner = 0x1000+0x4fc+0x28;
+    assert(yww_air_dt(owner)==yww_tick());
+    assert(yww_air_dt(123)==1.0 && yww_player_unit(123)==1);
+    assert(yww_counter_dt(owner)==(yww_tick()<1 ? 1.0 : yww_dt(owner)));
+    assert(yww_state_step(0,owner+0x1c8)==yww_player_unit(owner));
+    assert(yww_state_step(0,owner+0x1c0)==1);
+    state_units+=yww_player_unit(owner);
+    assert(yww_dt(0x1000+0x4fc+0x28) == (normal ? 1.0 : 0.5));
     assert(yww_dt(123)==1.0);
     xy[0]=2; xy[1]=-4;
     yww_request(0x028FFE78,0x1000+0x59c,0);
-    assert(xy[0]==(!fast || calls<=2?2:1) && xy[1]==(!fast || calls<=2?-4:-2));
+    assert(xy[0]==(normal?2:1) && xy[1]==(normal?-4:-2));
 }
 }
 namespace interp {
@@ -220,10 +251,14 @@ unsigned effective_swap_interval(unsigned){return 99;}
 extern "C" {
 #include "ppc.h"
 int yww_skip_action(uint32_t);
+unsigned yww_action_step(uint32_t);
+double yww_tick();
+double yww_decay(double);
 void indirect(Cpu *c) { ppc_dispatch(c); }
 void yww_map();
 extern unsigned calls,ticks,counts[10],fast,pairing;
 extern unsigned logic,render,other,active;
+extern unsigned state_units;
 }
 namespace interp {
 void step_done(); int vsync_rate(); unsigned effective_swap_interval(unsigned);
@@ -244,22 +279,32 @@ void frame() {
 }
 int main(int argc, char **){
     fast = argc>1; pairing = argc>2;
-    if (argc==4) {
+    if (argc>=4) {
+        bool full=argc==5;
         auto tick=[]() {
             Cpu root={}; root.pc=0x02BD817C; root.lr=0x02BBDF8C; root.r[3]=0x4000;
             ppc_dispatch(&root); interp::step_done();
             assert(interp::vsync_rate()==2);
         };
         for(int i=0;i<120;i++) tick();
-        assert(logic==60 && render==120 && other==120 && calls==0);
+        assert(logic==(full?120:60) && render==120 && other==120 && calls==0);
+        assert(yww_tick()==(full?0.5:1.0) && yww_decay(0.25)==(full?0.5:0.25));
         active=1;
         tick(); tick(); tick();
-        assert(calls==2);
-        for(int i=0;i<120;i++) tick();
-        assert(calls==122 && logic==182 && render==243 && other==243);
+        assert(calls==(full?3:2));
+        unsigned advances=0;
+        state_units=0;
+        for(int i=0;i<120;i++) {
+            if(full) assert(!yww_skip_action(0x02431B08));
+            advances+=yww_action_step(0x02431B08);
+            tick();
+        }
+        assert(advances==60);
+        assert(state_units==(full?60:120));
+        assert(calls==(full?123:122) && logic==(full?243:182) && render==243 && other==243);
         active=0; yww_map(); tick();
         for(int i=0;i<120;i++) tick();
-        assert(logic==243 && render==364 && other==364);
+        assert(logic==(full?364:243) && render==364 && other==364);
         return 0;
     }
     assert(interp::effective_swap_interval(2)==2);
@@ -285,11 +330,13 @@ int main(int argc, char **){
         self.compile("c++", "-std=c++17", "main.cpp", "host.cpp", "libgamecode.a",
                      *n.LINK_FLAGS.split(), "-o", "clock")
         for rate, world, flags in [("60","1",[]), ("120","0",["fast"]), ("120","1",["fast","paired"]),
-                                   ("120","1",["fast","paired","global"])]:
+                                   ("120","1",["fast","paired","global"]),
+                                   ("120","1",["fast","paired","global","full"])]:
             with self.subTest(rate=rate, world=world), patch.dict(
                 os.environ, YWW_NATIVE_RATE=rate, YWW_TRACE_MOTION="0",
                 YWW_WORLD_TASKS=world, YWW_TRACE_TASKS="0",
-                YWW_GLOBAL_120="1" if "global" in flags else "0"
+                YWW_GLOBAL_120="1" if "global" in flags else "0",
+                YWW_LOGIC_120="1" if "full" in flags else "0"
             ):
                 self.compile("./clock", *flags)
 

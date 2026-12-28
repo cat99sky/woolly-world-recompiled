@@ -15,13 +15,19 @@ import yww
 
 def summarize(log):
     samples = []
+    logic = []
+    extra = 0
     paired = protected = overflow = 0
     observed = set()
     with log.open(errors="replace") as stream:
         for line in stream:
-            if not line.startswith(("[yww-native]", "[yww-world]", "[yww-task]")):
+            if not line.startswith(("[yww-native]", "[yww-world]", "[yww-task]", "[yww-global]")):
                 continue
-            fields = dict(re.findall(r"([a-z/]+)=([0-9a-f.]+)", line))
+            fields = dict(re.findall(r"([a-z_/]+)=([0-9a-f.]+)", line))
+            if line.startswith("[yww-global]"):
+                extra += int(fields["extra_draws"])
+                if "logic/s" in fields:
+                    logic.append(float(fields["logic/s"]))
             if line.startswith("[yww-native]") and fields.get("next") == fields.get("target"):
                 samples.append((fields["target"], fields["player/s"], fields["draw/s"], fields["swap/s"]))
             elif line.startswith("[yww-world]"):
@@ -30,9 +36,11 @@ def summarize(log):
                 overflow += int(fields["overflow"])
             elif line.startswith("[yww-task]") and fields.get("full") == "1":
                 observed.add(fields["pc"])
+    stats = (f"Logic/s min {min(logic):.2f} max {max(logic):.2f}  extra draws {extra}\n"
+             if logic else "")
     return (f"{log.name}  stable windows {len(samples)}  120 Hz windows "
             f"{sum(s[0] == '120' for s in samples)}  paired {paired}  "
-            f"protected {protected}  overflow {overflow}\n"
+            f"protected {protected}  overflow {overflow}\n{stats}"
             f"Sampled full-step PC candidates  {', '.join(sorted(observed)) or 'none'}\n"
             "Target  Player/s  Draw/s  Swap/s\n" + "\n".join("  ".join(s) for s in samples))
 
@@ -40,6 +48,7 @@ def summarize(log):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("game", type=Path)
+    parser.add_argument("--logic120", action="store_true", help="test full-rate global logic")
     data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
     parser.add_argument("--save", type=Path, default=data / "woolly-world-recompiled/save")
     args = parser.parse_args()
@@ -59,7 +68,8 @@ def main():
         log = run / f"{rate}.log"
         print(f"Play the same segment at {rate} Hz and close the game normally.", flush=True)
         cmd = [sys.executable, str(yww.ROOT / "yww.py"), "run", str(game),
-               f"--native{rate}", "--save", str(run / str(rate) / "save")]
+               "--logic120" if args.logic120 and rate == 120 else f"--native{rate}",
+               "--save", str(run / str(rate) / "save")]
         with log.open("w") as stream:
             result = subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT,
                                     env=dict(os.environ, YWW_TRACE_TASKS="1",

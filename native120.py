@@ -27,13 +27,46 @@ SITES = {
     ),
     "0289EA98": (("0289EAB8: 83DF01EC", "ld32("),),
 }
+# Keep velocity in original units. Scale acceleration and displacement
+# separately. Two applications of half-step drag must equal one full step.
+TIME_SITES = {
+    "028863EC": (("02886458: EC0C07BA", "c->f[12].ps0"),),
+    "028864F4": (("028865C4: EC0A5FFA", "c->f[10].ps0"),
+                 ("028865E8: EC0A5FFA", "c->f[10].ps0")),
+    # Flutter curve at +0xd0 is fractional, the +0xdc timer is integral.
+    "028963F8": (("02896624: EDAD482A", "c->f[9].ps0"),
+                 ("02896678: 38C60001", "0x00000001u")),
+    "02886640": (("02886654: EDAD082A", "c->f[1].ps0"),
+                 ("0288666C: EDAD0828", "c->f[1].ps0")),
+    "02886688": (("02886694: EC0D0828", "c->f[1].ps0"),
+                 ("028866B4: EC0D082A", "c->f[1].ps0")),
+    "02A63250": (("02A63350: EFC941FC", "c->f[9].ps0"),),
+    "02A9C508": (
+        ("02A9C9C0: C007C0B4", "ldf32(ea)"),
+        ("02A9C9F0: ECE80272", "c->f[8].ps0"),
+        ("02A9CAE4: EDA0302A", "c->f[6].ps0"),
+        ("02A9CAEC: 114B602A", "c->f[12].ps0"),
+        ("02A9CAEC: 114B602A", "c->f[12].ps1"),
+    ),
+    "02192154": tuple((site, "0x00000001u") for site in (
+        "02192298: 396B0001", "021922AC: 398C0001",
+        "021922B4: 38E70001", "021922D4: 396B0001")),
+}
 ENTRIES = {
     "02312E74": "const uint32_t yww_caller = c->lr;",
-    "02192154": "if (yww_skip_action(c->lr)) return;",
+    "02192154": ("if (yww_skip_action(c->lr)) return;\n"
+                 "    const unsigned yww_inc = yww_state_step(c->lr, c->r[3]);"),
     "02AA82A4": "yww_map();",
 }
 DECL = """
 extern void yww_map(void);
+extern double yww_tick(void);
+extern double yww_air_dt(uint32_t);
+extern double yww_counter_dt(uint32_t);
+extern unsigned yww_player_unit(uint32_t);
+extern unsigned yww_state_step(uint32_t, uint32_t);
+extern double yww_decay(double);
+extern unsigned yww_action_step(uint32_t);
 extern double yww_dt(uint32_t);
 extern int yww_skip_action(uint32_t);
 extern void yww_request(uint32_t, uint32_t, uint32_t);
@@ -53,11 +86,26 @@ def transform(body, name):
     if name == "02312E74":
         site = "/* 02312ECC: 90EC0540 */"
         body = once(body, site, site + "\n    yww_request(yww_caller, c->r[29], c->r[12]);")
-    for marker, operand in SITES.get(name, ()):
+    for marker, operand in SITES.get(name, ()) + TIME_SITES.get(name, ()):
         lines = [line for line in body.splitlines() if marker in line]
         if len(lines) != 1:
             raise ValueError(f"Unexpected JP v32 opcode at {marker}")
-        changed = once(lines[0], operand, "yww_dt(c->r[31]) * " + operand)
+        if name == "02192154":
+            replacement = "yww_inc"
+        elif name == "0289EA98":
+            # Full logic adjusts the action age at its source (+0x1c8+0x24).
+            replacement = "yww_counter_dt(c->r[31]) * " + operand
+        elif name == "028963F8" and operand == "0x00000001u":
+            replacement = "yww_player_unit(c->r[31])"
+        elif name in TIME_SITES and name.startswith(("02886", "028963")):
+            owner = 3 if name in ("02886640", "02886688") else 31
+            replacement = f"yww_air_dt(c->r[{owner}]) * " + operand
+        elif name in TIME_SITES:
+            replacement = ("yww_decay(ldf32(ea))" if operand == "ldf32(ea)"
+                           else "yww_tick() * " + operand)
+        else:
+            replacement = "yww_dt(c->r[31]) * " + operand
+        changed = once(lines[0], operand, replacement)
         body = once(body, lines[0], changed)
     return body
 
@@ -114,7 +162,7 @@ def install(directory):
     pending = {}
     found = set()
     adapters = set()
-    names = SITES.keys() | ENTRIES.keys()
+    names = SITES.keys() | ENTRIES.keys() | TIME_SITES.keys()
     for path in sorted(directory.glob("code_[0-9]*.c")):
         source = path.read_text()
         adapters.update(forwarders(source))

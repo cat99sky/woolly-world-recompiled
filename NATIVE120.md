@@ -2,6 +2,28 @@
 
 This single-player Linux experiment ports the [motion benchmark](https://github.com/cat99sky/twilight-princess-hd-recomp/pull/7) and [playable build](https://github.com/cat99sky/steamos/blob/main/scripts/yww/build-playable120.py) to a fresh source build. Track acceptance in [SteamOS #144](https://github.com/cat99sky/steamos/issues/144). Use the [normal build requirements](docs/BUILD.md) and a GNU-compatible ELF linker with --wrap. The normal build and its build marker stay separate.
 
+## Full-rate logic experiment
+
+Build with `python3 yww.py build GAME --native120`. For JP v32 single-player tests use
+`python3 compare_native120.py GAME --save SAVE --logic120` or run a disposable save
+directly with `python3 yww.py run GAME --save COPY --logic120`.
+
+This option starts half steps at the first swap and keeps them active across scene
+changes. It disables logic-child deferral and world task pairing. Enemy action
+callbacks run on both steps. Their original integer counters advance once per
+pair, so check for repeated events triggered by equality tests. The title orbit,
+world map velocity, drag, displacement and air control have individual timing
+adjustments. The player's action state at controller + 0x1C8 and flutter timer
+at +0xDC retain original counter units. The flutter curve at +0xD0 advances by
+half a frame per update. Read the integer action age directly in this mode.
+The startup sequence and other unconverted animations and timers can still run
+early. Keep this mode experimental until more routes have been measured.
+
+Set `YWW_TRACE_TASKS=1 YWW_TRACE_MOTION=1` to record per-window logic, draw and
+swap rates, per-tick camera angle and map X/Z, and player positions. Compare
+elapsed time and displacement at matching input durations. Scheduler rates alone
+cannot establish game speed.
+
 ## Global rendering option
 
 Build once with `python3 yww.py build GAME --native120`. Run `python3 yww.py run GAME --global120 --save SAVE` for the experimental global clock. The existing `--native120` mode still uses 60 Hz outside gameplay and `--native60` stays at 60 throughout. Use separate copies of SAVE for testing.
