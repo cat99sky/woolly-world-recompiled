@@ -135,10 +135,22 @@ def check_patches():
               flush=True)
 
 
-def build(game):
+def build_stamp(native):
+    if not native:
+        return RUNTIME_TREE
+    digest = hashlib.sha256()
+    for name in ("native120.py", "native120.c"):
+        digest.update((ROOT / name).read_bytes())
+    return RUNTIME_TREE + "-native-" + digest.hexdigest()
+
+
+def build(game, native=False):
     rpx = verify(game) if game is not None else None
     fetch_runtime()
     mode = "jp-v32" if rpx else "smoke"
+    if native:
+        import native120
+        mode = "jp-v32-native120"
     build_dir = WORK / mode
     generated = build_dir / "generated"
     generated.mkdir(parents=True, exist_ok=True)
@@ -154,6 +166,8 @@ def build(game):
         if list(translator.glob("hooks*.txt")):
             raise ValueError("Unexpected hook list in the title translator directory.")
         subprocess.run([sys.executable, str(translator / "recomp.py"), str(rpx), str(generated)], check=True)
+        if native:
+            native120.install(generated)
     else:
         subprocess.run([sys.executable, str(RUNTIME / "tools/recomp/stubgen.py"), str(generated)], check=True)
     binary_dir = build_dir / "cmake"
@@ -162,23 +176,29 @@ def build(game):
     subprocess.run(["cmake", "-S", str(RUNTIME), "-B", str(binary_dir), "-G", "Ninja",
                     "-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++",
                     "-DCMAKE_BUILD_TYPE=Release", "-DWWHD_RENDERER=VULKAN",
+                    *([f"-DCMAKE_EXE_LINKER_FLAGS={native120.LINK_FLAGS}"] if native else []),
                     f"-DGEN_DIR={generated}"], check=True)
     subprocess.run(["cmake", "--build", str(binary_dir), "--target", "wwhd"], check=True)
-    stamp.write_text(RUNTIME_TREE + "\n", encoding="ascii")
+    stamp.write_text(build_stamp(native) + "\n", encoding="ascii")
     print(binary_dir / "wwhd")
 
 
-def run(game, save):
+def run(game, save, native=False, control=False):
     verify(game)
-    binary = WORK / "jp-v32/cmake/wwhd"
+    mode = "jp-v32-native120" if native else "jp-v32"
+    binary = WORK / mode / "cmake/wwhd"
+    command = "python3 yww.py build GAME" + (" --native120" if native else "")
     if not binary.is_file():
-        raise ValueError("Build this title first with: python3 yww.py build GAME")
+        raise ValueError(f"Build this title first with: {command}")
     stamp = binary.parent / "runtime-revision"
-    if not stamp.is_file() or stamp.read_text(encoding="ascii").strip() != RUNTIME_TREE:
-        raise ValueError("Runtime changed. Rebuild before playing: python3 yww.py build GAME")
+    if not stamp.is_file() or stamp.read_text(encoding="ascii").strip() != build_stamp(native):
+        raise ValueError(f"Runtime changed. Rebuild before playing: {command}")
     save.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, WWHD_RPX="pj023.rpx", WWHD_INTERP="0", WWHD_INTERP_FPS="60",
                WWHD_GAME_UI_ONLY="1", WWHD_PRO_CONTROLLER="1", WWHD_VIEW_BUTTON="0")
+    if native:
+        env.update(WWHD_UNCAPPED="0", WWHD_VK_UNCAPPED="0",
+                   YWW_NATIVE_RATE="60" if control else "120")
     env.setdefault("WWHD_RES_SCALE", "1")
     state = save.parent / "runtime"
     state.mkdir(parents=True, exist_ok=True)
@@ -199,7 +219,13 @@ def main():
     for name in ("verify", "build", "run"):
         cmd = sub.add_parser(name)
         cmd.add_argument("game", type=Path, help="root of your extracted JP v32 game")
+        if name in ("build", "run"):
+            rates = cmd.add_mutually_exclusive_group()
+            rates.add_argument("--native120", action="store_true",
+                             help="experimental JP v32 native single-player substeps")
         if name == "run":
+            rates.add_argument("--native60", action="store_true",
+                               help="run the experimental binary at the control rate")
             data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
             cmd.add_argument("--save", type=Path, default=data / "woolly-world-recompiled/save")
     args = parser.parse_args()
@@ -210,11 +236,11 @@ def main():
     elif args.action == "smoke":
         build(None)
     elif args.action == "build":
-        build(args.game.resolve())
+        build(args.game.resolve(), args.native120)
     elif args.action == "verify":
         verify(args.game.resolve())
     else:
-        run(args.game.resolve(), args.save.resolve())
+        run(args.game.resolve(), args.save.resolve(), args.native120 or args.native60, args.native60)
 
 
 if __name__ == "__main__":
