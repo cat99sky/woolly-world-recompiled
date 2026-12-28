@@ -65,6 +65,9 @@ class NativeTest(unittest.TestCase):
             exe, _, env = launch.call_args.args
             self.assertEqual(exe, binary)
             self.assertEqual(env["YWW_NATIVE_RATE"], "120")
+            self.assertEqual(env["YWW_GLOBAL_120"], "0")
+            yww.run(self.root, self.root / "save", True, global120=True)
+            self.assertEqual(launch.call_args.args[2]["YWW_GLOBAL_120"], "1")
             yww.run(self.root, self.root / "save", True, True)
             self.assertEqual(launch.call_args.args[2]["YWW_NATIVE_RATE"], "60")
             for key in ("WWHD_INTERP", "WWHD_UNCAPPED", "WWHD_VK_UNCAPPED"):
@@ -147,9 +150,31 @@ double yww_dt(uint32_t);
 void yww_request(uint32_t,uint32_t,uint32_t);
 float xy[2];
 unsigned calls, ticks, counts[10], fast, pairing;
+unsigned logic, render, other, active;
 Cpu *yww_host_call(Cpu *);
 void indirect(Cpu *);
 void ppc_dispatch(Cpu *c) {
+    if (c->pc == 0x02BD817C) {
+        Cpu child={};
+        child.pc=0x02BD7C24; child.r[3]=c->r[3]+0x2C; child.lr=0x02BD7CE4;
+        indirect(&child);
+        assert(child.r[3]==0);
+        child.pc=0x02BD7C24; child.r[3]=c->r[3]+0xB4;
+        indirect(&child);
+        child.pc=0x02BD89A0; indirect(&child);
+        return;
+    }
+    if (c->pc==0x02BD7C24) {
+        if (c->r[3]==0x402C) {
+            ++logic;
+            if(active) {
+                Cpu player={}; player.pc=0x028F5C9C; player.r[3]=0x1000;
+                player.lr=0x02BD7C88; indirect(&player);
+            }
+        } else ++other;
+        c->r[3]=0; return;
+    }
+    if (c->pc==0x02BD89A0) ++render;
     if (c->pc == 0x0208EEFC) {
         c->pc = 0x02123450;
         c->r[3] -= 0x1000;
@@ -198,6 +223,7 @@ int yww_skip_action(uint32_t);
 void indirect(Cpu *c) { ppc_dispatch(c); }
 void yww_map();
 extern unsigned calls,ticks,counts[10],fast,pairing;
+extern unsigned logic,render,other,active;
 }
 namespace interp {
 void step_done(); int vsync_rate(); unsigned effective_swap_interval(unsigned);
@@ -218,6 +244,24 @@ void frame() {
 }
 int main(int argc, char **){
     fast = argc>1; pairing = argc>2;
+    if (argc==4) {
+        auto tick=[]() {
+            Cpu root={}; root.pc=0x02BD817C; root.lr=0x02BBDF8C; root.r[3]=0x4000;
+            ppc_dispatch(&root); interp::step_done();
+            assert(interp::vsync_rate()==2);
+        };
+        for(int i=0;i<120;i++) tick();
+        assert(logic==60 && render==120 && other==120 && calls==0);
+        active=1;
+        tick(); tick(); tick();
+        assert(calls==2);
+        for(int i=0;i<120;i++) tick();
+        assert(calls==122 && logic==182 && render==243 && other==243);
+        active=0; yww_map(); tick();
+        for(int i=0;i<120;i++) tick();
+        assert(logic==243 && render==364 && other==364);
+        return 0;
+    }
     assert(interp::effective_swap_interval(2)==2);
     for(int i=0;i<60;++i) {interp::step_done();assert(interp::vsync_rate()==1);}
     frame(); assert(interp::vsync_rate()==1);
@@ -240,10 +284,12 @@ int main(int argc, char **){
         self.compile("ar", "rcs", "libgamecode.a", "code_yww_native.o")
         self.compile("c++", "-std=c++17", "main.cpp", "host.cpp", "libgamecode.a",
                      *n.LINK_FLAGS.split(), "-o", "clock")
-        for rate, world, flags in [("60","1",[]), ("120","0",["fast"]), ("120","1",["fast","paired"])]:
+        for rate, world, flags in [("60","1",[]), ("120","0",["fast"]), ("120","1",["fast","paired"]),
+                                   ("120","1",["fast","paired","global"])]:
             with self.subTest(rate=rate, world=world), patch.dict(
                 os.environ, YWW_NATIVE_RATE=rate, YWW_TRACE_MOTION="0",
-                YWW_WORLD_TASKS=world, YWW_TRACE_TASKS="0"
+                YWW_WORLD_TASKS=world, YWW_TRACE_TASKS="0",
+                YWW_GLOBAL_120="1" if "global" in flags else "0"
             ):
                 self.compile("./clock", *flags)
 

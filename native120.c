@@ -19,6 +19,12 @@ static uint32_t previous_player;
 static atomic_uint first_player;
 static atomic_int trace;
 static atomic_uint swaps_seen;
+// JP v32 dispatches the logic subtree separately from draw and presentation.
+enum { FRAME_ROOT = 0x02BD817C, FRAME_LR = 0x02BBDF8C,
+       NODE = 0x02BD7C24, CHILD_LR = 0x02BD7CE4, LOGIC_OFFSET = 0x2C };
+static _Thread_local uint32_t frame_root;
+static atomic_int global_rate, deferred;
+static atomic_uint logic_ticks, draw_only;
 
 static int enabled(const char *key, const char *expected) {
     const char *value = getenv(key);
@@ -110,6 +116,27 @@ static int forwarder(uint32_t pc) {
 }
 
 void __wrap_ppc_dispatch(Cpu *c) {
+    if (atomic_load(&global_rate)) {
+        if (c->pc == FRAME_ROOT && c->lr == FRAME_LR && c->r[3]) {
+            uint32_t saved = frame_root;
+            frame_root = c->r[3];
+            __real_ppc_dispatch(c);
+            frame_root = saved;
+            return;
+        }
+        if (frame_root && c->pc == NODE && c->lr == CHILD_LR &&
+            c->r[3] == frame_root + LOGIC_OFFSET) {
+            // Zero asks the scheduler to continue with the next sibling.
+            // Never suppress a draw, swap or input callback individually.
+            if (!atomic_load(&phase) && (atomic_load(&swaps_seen) & 1u)) {
+                atomic_store(&deferred, 1);
+                ++draw_only;
+                c->r[3] = 0;
+                return;
+            }
+            ++logic_ticks;
+        }
+    }
     if (c->pc == DRAW) atomic_fetch_add(&draws, 1);
     // Keep schedulers and their children together at the original dispatch cadence.
     if (current_task && (c->pc == DRAW || c->lr == UPDATE_LR))
@@ -149,7 +176,9 @@ void __wrap_ppc_dispatch(Cpu *c) {
 
 // 0: ordinary guest tick. 1 and 2: first and second native half steps.
 // Clock and simulation read one phase, changed only at a guest swap.
-int __wrap__ZN6interp10vsync_rateEv(void) { return atomic_load(&phase) ? 2 : 1; }
+int __wrap__ZN6interp10vsync_rateEv(void) {
+    return atomic_load(&global_rate) || atomic_load(&phase) ? 2 : 1;
+}
 uint32_t __wrap__ZN6interp23effective_swap_intervalEj(uint32_t n) { return n; }
 void yww_map(void) { atomic_store(&returning, 1); }
 double yww_dt(uint32_t owner) {
@@ -173,6 +202,7 @@ void __wrap__ZN6interp9step_doneEv(void) {
     static int requested = -1;
     if (requested < 0) {
         requested = enabled("YWW_NATIVE_RATE", "120");
+        atomic_store(&global_rate, requested && enabled("YWW_GLOBAL_120", "1"));
         int log_tasks = enabled("YWW_TRACE_TASKS", "1");
         int pair_tasks = requested && !enabled("YWW_WORLD_TASKS", "0");
         atomic_store(&pair_enabled, pair_tasks);
@@ -184,10 +214,13 @@ void __wrap__ZN6interp9step_doneEv(void) {
     unsigned p = atomic_exchange(&players, 0), d = atomic_exchange(&draws, 0);
     unsigned id = atomic_load(&first_player), old = atomic_load(&phase);
     int map = atomic_exchange(&returning, 0);
-    if (!requested || map || p != 1 || d != 1 || !id) consecutive = 0;
-    else if (previous_player != id) consecutive = 1;
-    else if (consecutive < 2) ++consecutive;
-    previous_player = id;
+    int intentional_gap = atomic_exchange(&deferred, 0) && !old && !p && d == 1 && !map;
+    if (!intentional_gap) {
+        if (!requested || map || p != 1 || d != 1 || !id) consecutive = 0;
+        else if (previous_player != id) consecutive = 1;
+        else if (consecutive < 2) ++consecutive;
+        previous_player = id;
+    }
     unsigned next = consecutive == 2 ? (old == 1 ? 2 : 1) : 0;
     atomic_store(&phase, next);
     __real__ZN6interp9step_doneEv();
@@ -206,6 +239,12 @@ void __wrap__ZN6interp9step_doneEv(void) {
             fprintf(stderr,"[yww-native] target=%u player/s=%.2f draw/s=%.2f swap/s=%.2f next=%u\n",
                     old ? 120 : 60, updates/elapsed, roots/elapsed, swaps/elapsed, next ? 120 : 60);
         if (atomic_load(&task_mode)) {
+            if (atomic_load(&global_rate)) {
+                unsigned ticks = atomic_exchange(&logic_ticks, 0);
+                unsigned extra = atomic_exchange(&draw_only, 0);
+                fprintf(stderr, "[yww-global] logic=%u extra_draws=%u draw/s=%.2f swap/s=%.2f\n",
+                        ticks, extra, roots/elapsed, swaps/elapsed);
+            }
             atomic_store(&task_reports, 0);
             unsigned ran = atomic_exchange(&passed, 0), held = atomic_exchange(&paired, 0);
             unsigned keep = atomic_exchange(&protected, 0), missed = atomic_exchange(&overflow, 0);

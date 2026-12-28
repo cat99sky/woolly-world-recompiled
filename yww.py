@@ -183,7 +183,7 @@ def build(game, native=False):
     print(binary_dir / "wwhd")
 
 
-def run(game, save, native=False, control=False):
+def run(game, save, native=False, control=False, global120=False):
     verify(game)
     mode = "jp-v32-native120" if native else "jp-v32"
     binary = WORK / mode / "cmake/wwhd"
@@ -198,7 +198,8 @@ def run(game, save, native=False, control=False):
                WWHD_GAME_UI_ONLY="1", WWHD_PRO_CONTROLLER="1", WWHD_VIEW_BUTTON="0")
     if native:
         env.update(WWHD_UNCAPPED="0", WWHD_VK_UNCAPPED="0",
-                   YWW_NATIVE_RATE="60" if control else "120")
+                   YWW_NATIVE_RATE="60" if control else "120",
+                   YWW_GLOBAL_120="1" if global120 and not control else "0")
     env.setdefault("WWHD_RES_SCALE", "1")
     state = save.parent / "runtime"
     state.mkdir(parents=True, exist_ok=True)
@@ -224,6 +225,8 @@ def main():
             rates.add_argument("--native120", action="store_true",
                              help="experimental JP v32 native single-player substeps")
         if name == "run":
+            rates.add_argument("--global120", action="store_true",
+                               help="experimental 120 Hz rendering across menus, map and gameplay")
             rates.add_argument("--native60", action="store_true",
                                help="run the experimental binary at the control rate")
             data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
@@ -240,7 +243,8 @@ def main():
     elif args.action == "verify":
         verify(args.game.resolve())
     else:
-        run(args.game.resolve(), args.save.resolve(), args.native120 or args.native60, args.native60)
+        run(args.game.resolve(), args.save.resolve(), args.native120 or args.native60 or args.global120,
+            args.native60, args.global120)
 
 
 if __name__ == "__main__":

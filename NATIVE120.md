@@ -2,6 +2,16 @@
 
 This single-player Linux experiment ports the [motion benchmark](https://github.com/cat99sky/twilight-princess-hd-recomp/pull/7) and [playable build](https://github.com/cat99sky/steamos/blob/main/scripts/yww/build-playable120.py) to a fresh source build. Track acceptance in [SteamOS #144](https://github.com/cat99sky/steamos/issues/144). Use the [normal build requirements](docs/BUILD.md) and a GNU-compatible ELF linker with --wrap. The normal build and its build marker stay separate.
 
+## Global rendering option
+
+Build once with `python3 yww.py build GAME --native120`. Run `python3 yww.py run GAME --global120 --save SAVE` for the experimental global clock. The existing `--native120` mode still uses 60 Hz outside gameplay and `--native60` stays at 60 throughout. Use separate copies of SAVE for testing.
+
+Global mode targets 119.88 draws and swaps per second from the title onward. The JP v32 frame scheduler at 02BD817C enters from 02BBDF8C. Its logic child at root + 0x2C dispatches through 02BD7C24. Outside detected gameplay the wrapper runs this child every other frame, leaving the other siblings and the draw root at the higher cadence. The intentionally omitted tick preserves the player detection history. Once the same single player is seen on two successive logic ticks, the normal native substeps take over.
+
+The additional draws use the game renderer without image synthesis. UI, map movement and animations driven by 60 Hz updates may keep the same pose on consecutive draws. No claim of 120 independent motion samples across all scenes. The scheduler layout is specific to JP v32. Check input, transitions and cutscenes when testing another route.
+
+In the log, `[yww-native] target` refers to the simulation and `[yww-global]` reports actual draw and swap rates plus counts of logic ticks and extra draws over each interval. With stable frame pacing outside a level expect equal counts. In single-player gameplay expect extra_draws=0 and player/s near 119.88. A 120 Hz or faster display is needed to see the higher output rate.
+
 ## One-session comparison
 
 Use an existing save directory. Replace GAME and SAVE with actual paths. Omit --save SAVE to use the launcher's default save if it exists.
