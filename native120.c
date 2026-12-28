@@ -19,6 +19,12 @@ static uint32_t previous_player;
 static atomic_uint first_player;
 static atomic_int trace;
 static atomic_uint swaps_seen;
+// JP v32 dispatches the logic subtree separately from draw and presentation.
+enum { FRAME_ROOT = 0x02BD817C, FRAME_LR = 0x02BBDF8C,
+       NODE = 0x02BD7C24, CHILD_LR = 0x02BD7CE4, LOGIC_OFFSET = 0x2C };
+static _Thread_local uint32_t frame_root;
+static atomic_int global_rate, full_logic, deferred;
+static atomic_uint logic_ticks, draw_only;
 
 static int enabled(const char *key, const char *expected) {
     const char *value = getenv(key);
@@ -63,6 +69,15 @@ static Task *lookup(uint32_t pc, uint32_t object, unsigned frame) {
 
 static void dispatch_world(Cpu *c) {
     unsigned frame = atomic_load(&swaps_seen), step = atomic_load(&phase);
+    if (atomic_load(&trace) && c->pc == 0x02AAB100) {
+        uint32_t obj = c->r[3];
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        fprintf(stderr, "[yww-camera] %u %.7f %.7f %.7f\n", frame,
+                ldf32(obj+0x33c), ldf32(obj+0x2b0), ldf32(obj+0x2b8));
+        fprintf(stderr, "[yww-map-state] %u %.6f %u\n", frame,
+                (double)now.tv_sec + now.tv_nsec * 1e-9, ld32(obj+0x118));
+    }
     Task *t = lookup(c->pc, c->r[3], frame);
     if (!t) {
         ++overflow;
@@ -110,6 +125,27 @@ static int forwarder(uint32_t pc) {
 }
 
 void __wrap_ppc_dispatch(Cpu *c) {
+    if (atomic_load(&global_rate)) {
+        if (c->pc == FRAME_ROOT && c->lr == FRAME_LR && c->r[3]) {
+            uint32_t saved = frame_root;
+            frame_root = c->r[3];
+            __real_ppc_dispatch(c);
+            frame_root = saved;
+            return;
+        }
+        if (frame_root && c->pc == NODE && c->lr == CHILD_LR &&
+            c->r[3] == frame_root + LOGIC_OFFSET) {
+            // Zero asks the scheduler to continue with the next sibling.
+            // Never suppress a draw, swap or input callback individually.
+            if (!atomic_load(&full_logic) && !atomic_load(&phase) && (atomic_load(&swaps_seen) & 1u)) {
+                atomic_store(&deferred, 1);
+                ++draw_only;
+                c->r[3] = 0;
+                return;
+            }
+            ++logic_ticks;
+        }
+    }
     if (c->pc == DRAW) atomic_fetch_add(&draws, 1);
     // Keep schedulers and their children together at the original dispatch cadence.
     if (current_task && (c->pc == DRAW || c->lr == UPDATE_LR))
@@ -149,14 +185,42 @@ void __wrap_ppc_dispatch(Cpu *c) {
 
 // 0: ordinary guest tick. 1 and 2: first and second native half steps.
 // Clock and simulation read one phase, changed only at a guest swap.
-int __wrap__ZN6interp10vsync_rateEv(void) { return atomic_load(&phase) ? 2 : 1; }
+int __wrap__ZN6interp10vsync_rateEv(void) {
+    return atomic_load(&global_rate) || atomic_load(&phase) ? 2 : 1;
+}
 uint32_t __wrap__ZN6interp23effective_swap_intervalEj(uint32_t n) { return n; }
 void yww_map(void) { atomic_store(&returning, 1); }
 double yww_dt(uint32_t owner) {
     return owner && owner == controller && atomic_load(&phase) ? 0.5 : 1.0;
 }
+double yww_tick(void) { return atomic_load(&full_logic) ? 0.5 : 1.0; }
+// The engine publishes time units during boot, before the first guest swap.
+double yww_clock_step(void) {
+    return enabled("YWW_NATIVE_RATE", "120") && enabled("YWW_GLOBAL_120", "1") &&
+           enabled("YWW_LOGIC_120", "1") ? 0.5 : 1.0;
+}
+double yww_air_dt(uint32_t owner) {
+    return atomic_load(&full_logic) ? yww_dt(owner) : 1.0;
+}
+double yww_counter_dt(uint32_t owner) {
+    return atomic_load(&full_logic) ? 1.0 : yww_dt(owner);
+}
+unsigned yww_player_unit(uint32_t owner) {
+    return yww_air_dt(owner) == 1.0 || atomic_load(&phase) != 2;
+}
+double yww_decay(double v) {
+    return atomic_load(&full_logic) && v > 0 ? __builtin_sqrt(v) : v;
+}
+unsigned yww_action_step(uint32_t lr) {
+    return world_tick || lr != 0x02431B08 || atomic_load(&phase) != 2;
+}
 int yww_skip_action(uint32_t lr) {
-    return !world_tick && lr == 0x02431B08 && atomic_load(&phase) == 2;
+    return !atomic_load(&full_logic) && !yww_action_step(lr);
+}
+unsigned yww_state_step(uint32_t lr, uint32_t state) {
+    if (controller && state == controller + 0x1c8)
+        return yww_player_unit(controller);
+    return yww_action_step(lr);
 }
 void yww_request(uint32_t lr, uint32_t handle, uint32_t request) {
     if (!atomic_load(&phase)) return;
@@ -173,8 +237,11 @@ void __wrap__ZN6interp9step_doneEv(void) {
     static int requested = -1;
     if (requested < 0) {
         requested = enabled("YWW_NATIVE_RATE", "120");
+        atomic_store(&global_rate, requested && enabled("YWW_GLOBAL_120", "1"));
+        int full = yww_clock_step() == 0.5;
+        atomic_store(&full_logic, full);
         int log_tasks = enabled("YWW_TRACE_TASKS", "1");
-        int pair_tasks = requested && !enabled("YWW_WORLD_TASKS", "0");
+        int pair_tasks = requested && !full && !enabled("YWW_WORLD_TASKS", "0");
         atomic_store(&pair_enabled, pair_tasks);
         atomic_store(&task_mode, log_tasks || pair_tasks);
         atomic_store(&task_log, log_tasks);
@@ -184,11 +251,16 @@ void __wrap__ZN6interp9step_doneEv(void) {
     unsigned p = atomic_exchange(&players, 0), d = atomic_exchange(&draws, 0);
     unsigned id = atomic_load(&first_player), old = atomic_load(&phase);
     int map = atomic_exchange(&returning, 0);
-    if (!requested || map || p != 1 || d != 1 || !id) consecutive = 0;
-    else if (previous_player != id) consecutive = 1;
-    else if (consecutive < 2) ++consecutive;
-    previous_player = id;
-    unsigned next = consecutive == 2 ? (old == 1 ? 2 : 1) : 0;
+    int intentional_gap = atomic_exchange(&deferred, 0) && !old && !p && d == 1 && !map;
+    if (!intentional_gap) {
+        if (!requested || map || p != 1 || d != 1 || !id) consecutive = 0;
+        else if (previous_player != id) consecutive = 1;
+        else if (consecutive < 2) ++consecutive;
+        previous_player = id;
+    }
+    // Full logic also needs half steps before player discovery, during
+    // transitions, and on the first tick after returning to the world map.
+    unsigned next = (atomic_load(&full_logic) || consecutive == 2) ? (old == 1 ? 2 : 1) : 0;
     atomic_store(&phase, next);
     __real__ZN6interp9step_doneEv();
 
@@ -201,11 +273,18 @@ void __wrap__ZN6interp9step_doneEv(void) {
     ++swaps;
     updates += p;
     roots += d;
-    if (!!old != !!next || elapsed >= 2.0) {
+    if (elapsed > 0 && (!!old != !!next || elapsed >= 2.0)) {
         if (elapsed > 0.0)
             fprintf(stderr,"[yww-native] target=%u player/s=%.2f draw/s=%.2f swap/s=%.2f next=%u\n",
-                    old ? 120 : 60, updates/elapsed, roots/elapsed, swaps/elapsed, next ? 120 : 60);
+                    old || atomic_load(&full_logic) ? 120 : 60, updates/elapsed, roots/elapsed,
+                    swaps/elapsed, next || atomic_load(&full_logic) ? 120 : 60);
         if (atomic_load(&task_mode)) {
+            if (atomic_load(&global_rate)) {
+                unsigned ticks = atomic_exchange(&logic_ticks, 0);
+                unsigned extra = atomic_exchange(&draw_only, 0);
+                fprintf(stderr, "[yww-global] logic=%u extra_draws=%u draw/s=%.2f swap/s=%.2f logic/s=%.2f\n",
+                        ticks, extra, roots/elapsed, swaps/elapsed, ticks/elapsed);
+            }
             atomic_store(&task_reports, 0);
             unsigned ran = atomic_exchange(&passed, 0), held = atomic_exchange(&paired, 0);
             unsigned keep = atomic_exchange(&protected, 0), missed = atomic_exchange(&overflow, 0);

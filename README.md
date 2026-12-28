@@ -18,7 +18,7 @@ After updating the driver, run the build command again before playing. The defau
 
 World 1-1 completion, a cold save reload into 1-2 and a world 1-4 room transition have been reported on the development runtime. A SteamOS regression run covers the opening and part of 1-1. A full playthrough is still pending. See [compatibility and reporting](docs/COMPATIBILITY.md) for the exact scope. This profile starts with the 60 Hz configuration and 1× internal resolution. Set `WWHD_RES_SCALE=3` for the 2160-line internal rendering target.
 
-For a separate experimental single-player build, see [native 120 Hz testing](NATIVE120.md). Default builds remain at the normal rate.
+For a separate experimental single-player build and the optional `--global120` rendering mode, see [native 120 Hz testing](NATIVE120.md). Default builds remain at the normal rate.
 
 ## Runtime and credits
 
