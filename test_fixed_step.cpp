@@ -26,7 +26,7 @@ constexpr bool transitions() {
     for (int i = 0; i < 600; ++i) {
         const auto a = fixed_plan(&clock, now, period);
         const auto b = fixed_plan(&clock, now + period/2 + (i%2 ? 300000 : -300000), period);
-        if (!a.simulate || b.simulate || (i && a.alpha != 0.5)) return false;
+        if (!a.simulate || b.simulate || b.alpha != 1.0 || (i && a.alpha != 0.5)) return false;
         count += a.simulate + b.simulate;
         now += period;
     }

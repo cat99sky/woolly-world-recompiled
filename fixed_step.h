@@ -39,7 +39,9 @@ YWW_INLINE FramePlan fixed_plan(FixedClock *clock, int64_t now, int64_t period) 
     // Half a tick of visual latency at 2x. At or below 1x show live poses.
     double alpha = elapsed >= period - period / 16 ? 1.0 :
                    0.5 + (double)clock->balance / (double)period;
-    FramePlan plan = {simulate, 0, alpha > 1 ? 1 : alpha};
+    // Snap within the same tolerance at the endpoint too. An odd period
+    // split across two integer timestamps must not request a second blend.
+    FramePlan plan = {simulate, 0, alpha >= 1.0 - 1.0/16 ? 1.0 : alpha};
     return plan;
 }
 
