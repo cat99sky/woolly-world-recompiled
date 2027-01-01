@@ -27,11 +27,11 @@ def replay_inputs(rate):
         WWHD_KEYS=",".join(f"{(a-1)*scale+1}-{b*scale}:{k}" for a, b, k in keys))
 
 
-def replay_summary(log, rate):
+def replay_summary(log, rate, *, full_logic=False):
     """Use monotonic time for speed measurements, including dropped frames."""
     scale = rate // 60
     confirm = 4160 * scale
-    stages, motion = {}, {}
+    stages, motion = {}, []
     with log.open(errors="replace") as stream:
         for line in stream:
             if line.startswith("[yww-map-state] "):
@@ -39,44 +39,54 @@ def replay_summary(log, rate):
                 if int(n) >= confirm:
                     stages[int(n)] = (float(t), int(state))
             elif line.startswith("[yww-motion] "):
-                _, n, t, _, x, y, *_ = line.split()
-                motion[int(n)] = (float(t), float(x), float(y))
+                _, n, t, _, x, y, _, grounded = line.split()
+                if motion and int(n) <= motion[-1][0]:
+                    raise ValueError(f"Repeated or reversed player swap in {log}")
+                motion.append((int(n), float(t), float(x), float(y), int(grounded, 16)))
     try:
-        start = stages[confirm][0]
+        # A scheduled press can fall between two simulation ticks.
+        start = next(value[0] for n, value in stages.items() if n <= confirm + 3*scale)
         enter = next(t for t, s in stages.values() if s == 17)
         fade = next(t for t, s in stages.values() if s == 18)
-        first_player = min(motion)
-        player = motion[first_player][0]
+        first_player, player = motion[0][:2]
         if not start < enter < fade < player:
             raise ValueError("unexpected event order")
         last_map = stages[max(n for n in stages if n < first_player)][0]
         rows = [f"Seconds after confirm  entry {enter-start:.4f}  fade {fade-start:.4f}  "
                 f"last map {last_map-start:.4f}  first player {player-start:.4f}"]
+        ticks = rate if full_logic else 60
         for key, name in [(6250, "Short jump"), (6370, "Flutter")]:
-            first = (key-1)*scale + 1
-            t, x, y = motion[first]
-            if motion[first+1][2] <= y:
-                raise ValueError("missing takeoff")
-            end = next(i for i in range(first+2, first+3*rate) if motion[i][2] <= y+0.0001)
-            height = max(motion[i][2] for i in range(first, end)) - y
-            rows.append(f"{name}  airtime {motion[end][0]-t:.4f} s  height {height:.4f}  "
-                        f"dx after {rate} ticks {motion[first+rate][1]-x:.4f}")
-    except (KeyError, StopIteration, ValueError) as exc:
+            press = (key-1)*scale + 1
+            # Compare actual contact changes, even when the landing height differs.
+            first = next(i for i in range(1, len(motion))
+                         if press - scale <= motion[i][0] <= press + 6*scale
+                         and motion[i-1][4] and not motion[i][4]
+                         and motion[i][3] > motion[i-1][3])
+            _, t, x, _, _ = motion[first]
+            end = next(i for i in range(first+1, min(len(motion), first+3*ticks))
+                       if motion[i][4])
+            height = max(row[3] for row in motion[first:end]) - motion[first-1][3]
+            rows.append(f"{name}  airtime {motion[end][1]-t:.4f} s  height {height:.4f}  "
+                        f"dx after {ticks} ticks {motion[first+ticks][2]-x:.4f}")
+    except (IndexError, KeyError, StopIteration, ValueError) as exc:
         raise ValueError(f"Incomplete 1-1 replay in {log}. Check save position and inputs.") from exc
     return "\n".join(rows)
 
 
-def summarize(log):
+def summarize(log, *, require_fixed=False):
     samples = []
+    fixed = []
     logic = []
     extra = 0
     paired = protected = overflow = 0
     observed = set()
     with log.open(errors="replace") as stream:
         for line in stream:
-            if not line.startswith(("[yww-native]", "[yww-world]", "[yww-task]", "[yww-global]")):
+            if not line.startswith(("[yww-fixed]", "[yww-native]", "[yww-world]", "[yww-task]", "[yww-global]")):
                 continue
             fields = dict(re.findall(r"([a-z_/]+)=([0-9a-f.]+)", line))
+            if line.startswith("[yww-fixed]"):
+                fixed.append(fields)
             if line.startswith("[yww-global]"):
                 extra += int(fields["extra_draws"])
                 if "logic/s" in fields:
@@ -89,6 +99,21 @@ def summarize(log):
                 overflow += int(fields["overflow"])
             elif line.startswith("[yww-task]") and fields.get("full") == "1":
                 observed.add(fields["pc"])
+    windows = [w for w in fixed if w["armed"] == "1" and int(w["extra_draws"])]
+    if require_fixed and not windows:
+        raise ValueError(f"Fixed clock never armed with extra draws in {log}")
+    if fixed:
+        hits = sum(int(w["projected_loads"]) for w in fixed)
+        player_hits = sum(int(w["player_loads"]) for w in fixed)
+        resets = sum(int(w["fallbacks"]) for w in fixed)
+        rows = [f"{log.name}  active fixed windows {len(windows)}/{len(fixed)}  "
+                f"projected loads {hits}  player loads {player_hits}  fallbacks {resets}"]
+        if not player_hits:
+            rows.append("No changed player draw reads observed. Player interpolation is unconfirmed.")
+        rows.append("Armed  Logic/s  Player/s  Draw/s  Swap/s  Extra draws")
+        rows.extend("  ".join(w[k] for k in ("armed", "logic/s", "player/s", "draw/s",
+                                             "swap/s", "extra_draws")) for w in fixed)
+        return "\n".join(rows)
     stats = (f"Logic/s min {min(logic):.2f} max {max(logic):.2f}  extra draws {extra}\n"
              if logic else "")
     return (f"{log.name}  stable windows {len(samples)}  120 Hz windows "
@@ -126,7 +151,7 @@ def main():
         else:
             print(f"Play the same segment at {rate} Hz and close the game normally.", flush=True)
         cmd = [sys.executable, str(yww.ROOT / "yww.py"), "run", str(game),
-               "--logic120" if (args.logic120 or args.replay_1_1) and rate == 120 else f"--native{rate}",
+               "--logic120" if args.logic120 and rate == 120 else f"--native{rate}",
                "--save", str(run / str(rate) / "save")]
         env = dict(os.environ, YWW_TRACE_TASKS="1", YWW_TRACE_MOTION="1", YWW_WORLD_TASKS="1")
         if args.replay_1_1:
@@ -134,11 +159,12 @@ def main():
         with log.open("w") as stream:
             result = subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT,
                                     env=env)
-        report = summarize(log)
-        if args.replay_1_1 and not result.returncode:
-            report += "\n" + replay_summary(log, rate)
+        report = summarize(log, require_fixed=bool(args.replay_1_1 and rate == 120
+                                                   and not args.logic120 and not result.returncode))
         with (run / "summary.txt").open("a") as stream:
             print(report, file=stream)
+            if args.replay_1_1 and not result.returncode:
+                print(replay_summary(log, rate, full_logic=args.logic120), file=stream)
         if result.returncode:
             sys.exit(f"Game exited with status {result.returncode}. Check {log}")
     print(f"Read {run / 'summary.txt'} and keep both logs. Do not share save folders.")

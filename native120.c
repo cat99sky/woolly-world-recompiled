@@ -124,7 +124,13 @@ static int forwarder(uint32_t pc) {
     }
 }
 
+#include "fixed120.inc"
+
 void __wrap_ppc_dispatch(Cpu *c) {
+    if (atomic_load(&fixed_mode)) {
+        fixed_dispatch(c);
+        return;
+    }
     if (atomic_load(&global_rate)) {
         if (c->pc == FRAME_ROOT && c->lr == FRAME_LR && c->r[3]) {
             uint32_t saved = frame_root;
@@ -186,17 +192,21 @@ void __wrap_ppc_dispatch(Cpu *c) {
 // 0: ordinary guest tick. 1 and 2: first and second native half steps.
 // Clock and simulation read one phase, changed only at a guest swap.
 int __wrap__ZN6interp10vsync_rateEv(void) {
+    if (atomic_load(&fixed_mode)) return atomic_load(&fixed_fast) ? 2 : 1;
     return atomic_load(&global_rate) || atomic_load(&phase) ? 2 : 1;
 }
 uint32_t __wrap__ZN6interp23effective_swap_intervalEj(uint32_t n) { return n; }
-void yww_map(void) { atomic_store(&returning, 1); }
+void yww_map(void) {
+    if (atomic_load(&fixed_mode)) fx.player = (DrawTrack){0};
+    else atomic_store(&returning, 1);
+}
 double yww_dt(uint32_t owner) {
     return owner && owner == controller && atomic_load(&phase) ? 0.5 : 1.0;
 }
 double yww_tick(void) { return atomic_load(&full_logic) ? 0.5 : 1.0; }
 // The engine publishes time units during boot, before the first guest swap.
 double yww_clock_step(void) {
-    return enabled("YWW_NATIVE_RATE", "120") && enabled("YWW_GLOBAL_120", "1") &&
+    return !enabled("YWW_FIXED_120", "1") && enabled("YWW_NATIVE_RATE", "120") && enabled("YWW_GLOBAL_120", "1") &&
            enabled("YWW_LOGIC_120", "1") ? 0.5 : 1.0;
 }
 double yww_air_dt(uint32_t owner) {
@@ -237,17 +247,23 @@ void __wrap__ZN6interp9step_doneEv(void) {
     static int requested = -1;
     if (requested < 0) {
         requested = enabled("YWW_NATIVE_RATE", "120");
-        atomic_store(&global_rate, requested && enabled("YWW_GLOBAL_120", "1"));
+        int fixed = requested && enabled("YWW_FIXED_120", "1");
+        atomic_store(&fixed_mode, fixed);
+        atomic_store(&global_rate, requested && !fixed && enabled("YWW_GLOBAL_120", "1"));
         int full = yww_clock_step() == 0.5;
         atomic_store(&full_logic, full);
         int log_tasks = enabled("YWW_TRACE_TASKS", "1");
-        int pair_tasks = requested && !full && !enabled("YWW_WORLD_TASKS", "0");
+        int pair_tasks = requested && !fixed && !full && !enabled("YWW_WORLD_TASKS", "0");
         atomic_store(&pair_enabled, pair_tasks);
         atomic_store(&task_mode, log_tasks || pair_tasks);
         atomic_store(&task_log, log_tasks);
         atomic_store(&trace, enabled("YWW_TRACE_MOTION", "1"));
     }
     ++swaps_seen;
+    if (atomic_load(&fixed_mode)) {
+        fixed_swap();
+        return;
+    }
     unsigned p = atomic_exchange(&players, 0), d = atomic_exchange(&draws, 0);
     unsigned id = atomic_load(&first_player), old = atomic_load(&phase);
     int map = atomic_exchange(&returning, 0);

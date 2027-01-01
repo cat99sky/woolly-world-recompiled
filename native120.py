@@ -133,7 +133,10 @@ def guard_imports(directory):
     # Keep the original call expression (including MUSTTAIL) intact. Macro
     # arguments are evaluated once. Only numbered code units include this file.
     guards = ['#include "funcs.h"', 'extern Cpu *yww_host_call(Cpu *);']
-    guards += [f"#define {sym}(cpu) {sym}(yww_host_call(cpu))" for sym in symbols]
+    pad = "imp_padscore_KPADReadEx"
+    if pad in symbols:
+        guards += ["extern void yww_kpad_read(Cpu *);", f"#define {pad} yww_kpad_read"]
+    guards += [f"#define {sym}(cpu) {sym}(yww_host_call(cpu))" for sym in symbols if sym != pad]
     (directory / "yww_import_guard.h").write_text("\n".join(guards) + "\n")
     # The translator's indirect import table also holds plain function pointers.
     # Mark these calls through typed thunks instead of changing import bodies.
@@ -143,9 +146,14 @@ def guard_imports(directory):
     for sym in symbols:
         if ", " + sym + "}," not in src:
             raise ValueError(f"Missing import table entry: {sym}")
+        if sym == pad:
+            src = src.replace(", " + sym + "},", ", yww_kpad_read},")
+            thunks.append("extern void yww_kpad_read(Cpu *);")
+            continue
         src = src.replace(", " + sym + "},", ", yww_guard_" + sym + "},")
         thunks.append(f"static void yww_guard_{sym}(Cpu *c) {{ {sym}(yww_host_call(c)); }}")
     table.write_text(once(src, '#include "funcs.h"', '#include "funcs.h"\n' + "\n".join(thunks)))
+    return pad in symbols
 
 
 def forwarders(source):
@@ -164,9 +172,13 @@ def forwarders(source):
             yield name
 
 
-def emit_native(directory, adapters):
+def emit_native(directory, adapters, has_pad=False):
+    for header in ("fixed120.inc", "fixed_step.h", "draw_view.h"):
+        (directory / header).write_bytes(Path(__file__).with_name(header).read_bytes())
     cases = "".join(f"        case 0x{name}u:\n" for name in sorted(adapters))
     native = Path(__file__).with_suffix(".c").read_text()
+    if has_pad:
+        native = "#define YWW_HAS_KPAD 1\n" + native
     code = cases + "            return 1;" if cases else ""
     (directory / "code_yww_native.c").write_text(
         once(native, "        /* YWW_FORWARDERS */", code))
@@ -195,12 +207,13 @@ def install(directory):
             pending[path] = once(source, '#include "funcs.h"', '#include "funcs.h"\n' + DECL)
     if found != names:
         raise ValueError(f"Missing JP v32 functions: {sorted(names-found)}")
-    guard_imports(directory)
+    has_pad = guard_imports(directory)
     for path in sorted(directory.glob("code_[0-9]*.c")):
         source = pending[path] if path in pending else path.read_text()
-        if "imp_" in source:
-            source = once(source, '#include "funcs.h"', '#include "yww_import_guard.h"')
-        elif path not in pending:
-            continue
-        path.write_text(source)
-    emit_native(directory, adapters)
+        include = '#include "funcs.h"'
+        headers = '#include "yww_import_guard.h"' if "imp_" in source else include
+        if "ldf32(" in source or "psq_load(" in source:
+            headers += '\n#include "draw_view.h"'
+        if headers != include or path in pending:
+            path.write_text(once(source, include, headers))
+    emit_native(directory, adapters, has_pad)

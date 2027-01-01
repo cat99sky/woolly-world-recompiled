@@ -139,7 +139,7 @@ def build_stamp(native):
     if not native:
         return RUNTIME_TREE
     digest = hashlib.sha256()
-    for name in ("native120.py", "native120.c"):
+    for name in ("native120.py", "native120.c", "fixed120.inc", "fixed_step.h", "draw_view.h"):
         digest.update((ROOT / name).read_bytes())
     return RUNTIME_TREE + "-native-" + digest.hexdigest()
 
@@ -183,7 +183,7 @@ def build(game, native=False):
     print(binary_dir / "wwhd")
 
 
-def run(game, save, native=False, control=False, global120=False, logic120=False):
+def run(game, save, native=False, control=False, global120=False, logic120=False, substep120=False):
     verify(game)
     mode = "jp-v32-native120" if native else "jp-v32"
     binary = WORK / mode / "cmake/wwhd"
@@ -198,6 +198,7 @@ def run(game, save, native=False, control=False, global120=False, logic120=False
                WWHD_GAME_UI_ONLY="1", WWHD_PRO_CONTROLLER="1", WWHD_VIEW_BUTTON="0")
     if native:
         env.update(WWHD_UNCAPPED="0", WWHD_VK_UNCAPPED="0",
+                   YWW_FIXED_120="0" if (control or global120 or logic120 or substep120) else "1",
                    YWW_NATIVE_RATE="60" if control else "120",
                    YWW_GLOBAL_120="1" if (global120 or logic120) and not control else "0",
                    YWW_LOGIC_120="1" if logic120 and not control else "0")
@@ -224,8 +225,10 @@ def main():
         if name in ("build", "run"):
             rates = cmd.add_mutually_exclusive_group()
             rates.add_argument("--native120", action="store_true",
-                             help="experimental JP v32 native single-player substeps")
+                             help="JP v32 single player, fixed simulation and up to 119.88 Hz drawing")
         if name == "run":
+            rates.add_argument("--substep120", action="store_true",
+                               help="legacy player substeps and world task pairing")
             rates.add_argument("--global120", action="store_true",
                                help="experimental 120 Hz rendering across menus, map and gameplay")
             rates.add_argument("--logic120", action="store_true",
@@ -247,8 +250,8 @@ def main():
         verify(args.game.resolve())
     else:
         run(args.game.resolve(), args.save.resolve(),
-            args.native120 or args.native60 or args.global120 or args.logic120,
-            args.native60, args.global120, args.logic120)
+            args.native120 or args.native60 or args.global120 or args.logic120 or args.substep120,
+            args.native60, args.global120, args.logic120, args.substep120)
 
 
 if __name__ == "__main__":
